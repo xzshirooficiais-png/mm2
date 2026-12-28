@@ -8,6 +8,7 @@ local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local camera = workspace.CurrentCamera
@@ -30,7 +31,6 @@ local CONFIG = {
 	PredAngleSmart = true, -- auto-adjust lead, IMM prior & aim part based on shooter-murderer angle
 	AutoShootMinConfidence = 0.42, -- minimum stability confidence [0..1] for AutoShoot
 	EquipSyncDelay = 0.10, -- wait after equipping from backpack so server/handle pose syncs
-	EquipLeadExtra = 0.0, -- solveFinalAim runs AFTER equip wait, so zero stale extra needed
 	ShowPredictionDot = true,
 	ShowPredOnlyWithGun = false,
 
@@ -47,12 +47,6 @@ local CONFIG = {
 	ShotLineColor = Color3.fromRGB(0, 235, 255),
 	ShotWallbangColor = Color3.fromRGB(175, 110, 255),
 
-	-- Murderer Throw Dodge Lines (appear only when Murderer throws Knife)
-	ShowKnifeAimLine = false, -- keep off so lines appear only on actual throws
-	ShowThrownKnifeLine = true, -- full trajectory line from throw origin to target/wall
-	KnifeLineRange = 160,
-	DangerProximity = 6.0, -- studs from throw line to trigger bright danger state
-
 	-- Gun Wallbang (Shoot Through Walls)
 	Wallbang = true, -- toggleable anytime with WallbangToggleKey
 	WallbangAutoShoot = true, -- allow AutoShoot to wallbang when Wallbang is ON
@@ -62,16 +56,6 @@ local CONFIG = {
 	WallbangStandOffMax = 19, -- maximum standoff ring radius on blink peek
 	WallbangPeekWait = 0.074, -- base replication sync time (s) for blink peek
 	WallbangToggleKey = Enum.KeyCode.V,
-
-	-- Local Knife Wallbang (your thrown knives pierce walls until hitting a player)
-	KnifeWallbang = true, -- toggleable anytime with KnifeWallbangToggleKey
-	KnifeWallbangPeek = true, -- brief safe peek confirm when target is behind a wall
-	KnifeWallbangToggleKey = Enum.KeyCode.B,
-	KnifeMaxRange = 180, -- max studs thrown knife flies before expiring
-	KnifeHitRadius = 3.0, -- hitbox sweep radius around flying knife / throw ray
-	KnifePeekDist = 5.0, -- clear standoff distance from target on wall-hit confirm
-	KnifePeekWait = 0.065, -- replication sync time (s) for knife hit confirm
-	KnifeFlightSpeed = 95, -- fallback speed (studs/s) when continuing past a wall
 
 	-- FPS Booster (reduces heavy effects without changing map look)
 	FPSBooster = true,
@@ -90,12 +74,8 @@ local CONFIG = {
 	PredReadyColor = Color3.fromRGB(0, 230, 170),
 	PredWallbangColor = Color3.fromRGB(165, 110, 255),
 	PredBlockedColor = Color3.fromRGB(255, 170, 40),
-	KnifeTrailColor = Color3.fromRGB(255, 130, 50),
-	KnifeWarnColor = Color3.fromRGB(255, 45, 45),
-	KnifeDangerColor = Color3.fromRGB(255, 240, 80),
-	LocalKnifePierceColor = Color3.fromRGB(0, 235, 255),
 
-	-- Shell Styling (Exact Match to First Script + Matched-Transparency Icons)
+	-- Shell Styling
 	GuiName = "ArethusaQuickShootGui",
 	DefaultSize = 120,
 	IdleFillColor = Color3.fromRGB(0, 0, 0),
@@ -168,7 +148,10 @@ local activeGunDrop = nil
 local activeGunVisuals = { hl = nil, bbg = nil, tl = nil, lastDist = -1 }
 local gunGrabActive = false
 local connections = {}
+local localCharConns = {}
+local localBpConns = {}
 local playerConns = {}
+local playerCharConns = {}
 local cooldownEnd = 0
 local cooldownTotal = CONFIG.ReloadTime
 local filterDirty = true
@@ -183,9 +166,15 @@ local localState = {
 	gun = nil,
 	gunHandle = nil,
 	hasGun = false,
-	hasKnife = false,
 	dirty = true,
 }
+
+local function clearConnList(list)
+	for i = #list, 1, -1 do
+		list[i]:Disconnect()
+		list[i] = nil
+	end
+end
 
 local function makeBeamAnchor(name, attName)
 	local p = Instance.new("Part")
@@ -224,7 +213,6 @@ local function refreshLocalState()
 	localState.gun = charGun or bpGun
 	localState.gunHandle = charGun and charGun:FindFirstChild("Handle")
 	localState.hasGun = (charGun ~= nil) or (bpGun ~= nil)
-	localState.hasKnife = ((char and char:FindFirstChild("Knife")) ~= nil) or ((bp and bp:FindFirstChild("Knife")) ~= nil)
 end
 
 local function ensureLocalState()
@@ -238,24 +226,25 @@ local function enforceSpeed(char)
 	filterDirty = true
 	localState.dirty = true
 	local hum = char:WaitForChild("Humanoid", 5)
-	if hum then
+	if hum and scriptActive and char == localPlayer.Character then
 		hum.WalkSpeed = CONFIG.TargetWalkSpeed
-		hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-			if hum.WalkSpeed ~= CONFIG.TargetWalkSpeed then
+		table.insert(localCharConns, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+			if scriptActive and hum.WalkSpeed ~= CONFIG.TargetWalkSpeed then
 				hum.WalkSpeed = CONFIG.TargetWalkSpeed
 			end
-		end)
+		end))
 	end
 end
 
-local function hookLocalContainer(container)
+local function hookLocalContainer(container, connList)
+	clearConnList(connList)
 	if not container then return end
-	table.insert(connections, container.ChildAdded:Connect(function(c)
+	table.insert(connList, container.ChildAdded:Connect(function(c)
 		if c:IsA("Tool") or c.Name == "HumanoidRootPart" or c.Name == "Head" then
 			localState.dirty = true
 		end
 	end))
-	table.insert(connections, container.ChildRemoved:Connect(function(c)
+	table.insert(connList, container.ChildRemoved:Connect(function(c)
 		if c:IsA("Tool") then
 			localState.dirty = true
 		end
@@ -263,13 +252,13 @@ local function hookLocalContainer(container)
 end
 
 if localPlayer.Character then
-	hookLocalContainer(localPlayer.Character)
+	hookLocalContainer(localPlayer.Character, localCharConns)
 	task.spawn(enforceSpeed, localPlayer.Character)
 end
-hookLocalContainer(localPlayer:FindFirstChildOfClass("Backpack"))
+hookLocalContainer(localPlayer:FindFirstChildOfClass("Backpack"), localBpConns)
 table.insert(connections, localPlayer.ChildAdded:Connect(function(c)
 	if c:IsA("Backpack") then
-		hookLocalContainer(c)
+		hookLocalContainer(c, localBpConns)
 		localState.dirty = true
 	end
 end))
@@ -278,7 +267,7 @@ table.insert(connections, localPlayer.CharacterAdded:Connect(function(char)
 	gunGrabActive = false
 	filterDirty = true
 	localState.dirty = true
-	hookLocalContainer(char)
+	hookLocalContainer(char, localCharConns)
 	task.spawn(enforceSpeed, char)
 end))
 
@@ -360,10 +349,6 @@ end
 
 local function localHasGun()
 	return ensureLocalState().hasGun
-end
-
-local function localHasKnife()
-	return ensureLocalState().hasKnife
 end
 
 -- ============================================================================
@@ -507,6 +492,8 @@ local tracker = {
 
 	imm = {
 		mu = { 0.20, 0.20, 0.14, 0.12, 0.14, 0.08, 0.12 },
+		sharp = { 0, 0, 0, 0, 0, 0, 0 },
+		priorW = { 0.20, 0.18, 0.14, 0.12, 0.14, 0.08, 0.14 },
 		forecasts = {},
 		dominant = "Parabolic",
 	},
@@ -535,20 +522,10 @@ local innocentParams = RaycastParams.new()
 innocentParams.FilterType = Enum.RaycastFilterType.Include
 innocentParams.RespectCanCollide = false
 
-local targetsParams = RaycastParams.new()
-targetsParams.FilterType = Enum.RaycastFilterType.Include
-targetsParams.RespectCanCollide = false
-
-local targetsOverlapParams = OverlapParams and OverlapParams.new() or nil
-if targetsOverlapParams then
-	targetsOverlapParams.FilterType = Enum.RaycastFilterType.Include
-end
-
 local function refreshWorldFilters()
 	local mapFilter = {}
 	local losFilter = {}
 	local innocentFilter = {}
-	local targetFilter = {}
 
 	for _, inst in ipairs({activeGunDrop, activeCylinder, predVisuals.dot, predVisuals.origin}) do
 		if inst then
@@ -561,9 +538,6 @@ local function refreshWorldFilters()
 		local c = p.Character
 		if c then
 			table.insert(mapFilter, c)
-			if p ~= localPlayer and isAlive(p) then
-				table.insert(targetFilter, c)
-			end
 			if p == localPlayer or c == tracker.char or not isAlive(p) then
 				table.insert(losFilter, c)
 			else
@@ -575,10 +549,6 @@ local function refreshWorldFilters()
 	mapParams.FilterDescendantsInstances = mapFilter
 	losParams.FilterDescendantsInstances = losFilter
 	innocentParams.FilterDescendantsInstances = innocentFilter
-	targetsParams.FilterDescendantsInstances = targetFilter
-	if targetsOverlapParams then
-		targetsOverlapParams.FilterDescendantsInstances = targetFilter
-	end
 	filterDirty = false
 end
 
@@ -595,16 +565,6 @@ end
 local function getInnocentParams()
 	if filterDirty then refreshWorldFilters() end
 	return innocentParams
-end
-
-local function getTargetsParams()
-	if filterDirty then refreshWorldFilters() end
-	return targetsParams
-end
-
-local function getTargetsOverlapParams()
-	if filterDirty then refreshWorldFilters() end
-	return targetsOverlapParams
 end
 
 local function getShooterOriginsFast(includeFutureSelf)
@@ -862,7 +822,8 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 				local center = part.Position + delta
 				local rx = part.CFrame.RightVector * (part.Size.X * 0.24)
 				local ry = part.CFrame.UpVector * (part.Size.Y * 0.24)
-				for _, off in ipairs({rx, -rx, ry, -ry}) do
+				for i = 1, 4 do
+					local off = (i == 1 and rx) or (i == 2 and -rx) or (i == 3 and ry) or -ry
 					local pt = center + off
 					if isClearFromOrigin(origins[1], pt, params) then
 						if not isLineBlockedByInnocent(origins[1], pt) then
@@ -932,7 +893,7 @@ function Pred.resetTracker(p, char, hrp, hum, pos)
 	tracker.parabolic.velXZ = initVelXZ
 	tracker.parabolic.velY = initVel.Y
 
-	tracker.strafe.ring = { { t = now, pos = pos, velXZ = initVelXZ } }
+	tracker.strafe.ring = { { t = now, pos = pos } }
 	tracker.strafe.oscScore = 0
 
 	tracker.pursuit.chasePlayer = nil
@@ -1325,9 +1286,9 @@ function Pred.forecastParabolicXZ(pos, t)
 	return Vector3.new(pos.X + disp.X, 0, pos.Z + disp.Z)
 end
 
-function Pred.updateStrafe(now, pos, rawVelXZ)
+function Pred.updateStrafe(now, pos)
 	local ring = tracker.strafe.ring
-	table.insert(ring, { t = now, pos = pos, velXZ = Pred.clampVecXZ(rawVelXZ, tracker.walkCap) })
+	table.insert(ring, { t = now, pos = pos })
 	while #ring > 3 and (now - ring[2].t) > CONFIG.PredStrafeWindow do
 		table.remove(ring, 1)
 	end
@@ -1830,7 +1791,8 @@ end
 
 function Pred.getAnglePriorWeights()
 	local prof = tracker.angle
-	local w = { 0.20, 0.18, 0.14, 0.12, 0.14, 0.08, 0.14 }
+	local w = tracker.imm.priorW
+	w[1], w[2], w[3], w[4], w[5], w[6], w[7] = 0.20, 0.18, 0.14, 0.12, 0.14, 0.08, 0.14
 	if not CONFIG.PredAngleSmart then
 		return w
 	end
@@ -1878,7 +1840,7 @@ function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
 
 		local sum = 0
 		local bestIdx, bestVal = 1, -1
-		local nextMu = { 0, 0, 0, 0, 0, 0, 0 }
+		local nextMu = imm.sharp
 		for i = 1, 7 do
 			local p = evalEntry.preds[i]
 			local ex = pos.X - p.X
@@ -1966,7 +1928,7 @@ function Pred.forecastByActiveMode(mode, pos, t, mParams, shooterPos, fullScan)
 	end
 
 	local mu = tracker.imm.mu
-	local sharp = {}
+	local sharp = tracker.imm.sharp
 	local sSum = 0
 	for i = 1, 7 do
 		local w = mu[i] ^ 1.65
@@ -2035,22 +1997,27 @@ function Pred.solveFinalAim(extraLead, fullScan, allowCornerSweep, overrideOrigi
 	tracker.wallbangReady = (not foundLOS) and CONFIG.Wallbang and (not sawInnocent)
 end
 
+function Pred.clearTarget()
+	if tracker.char then
+		tracker.player = nil
+		tracker.char = nil
+		tracker.hrp = nil
+		tracker.hum = nil
+		tracker.predPos = nil
+		tracker.aimPos = nil
+		tracker.sourcePart = nil
+		tracker.hasLOS = false
+		tracker.innocentBlocked = false
+		tracker.wallbangReady = false
+		filterDirty = true
+	end
+	Pred.hideVisuals()
+end
+
 function Pred.update(dt)
 	local murd = findMurderer()
 	if not murd or not murd.Character or murd == localPlayer then
-		if tracker.char then
-			tracker.player = nil
-			tracker.char = nil
-			tracker.hrp = nil
-			tracker.hum = nil
-			tracker.predPos = nil
-			tracker.aimPos = nil
-			tracker.hasLOS = false
-			tracker.innocentBlocked = false
-			tracker.wallbangReady = false
-			filterDirty = true
-		end
-		Pred.hideVisuals()
+		Pred.clearTarget()
 		return
 	end
 
@@ -2061,17 +2028,19 @@ function Pred.update(dt)
 	if not murdHRP or not murdHum or murdHum.Health <= 0 then
 		tracker.hasLOS = false
 		tracker.wallbangReady = false
+		tracker.aimPos = nil
+		tracker.predPos = nil
 		Pred.hideVisuals()
 		return
 	end
 
 	local now = os.clock()
 	local pos = murdHRP.Position
-	if tracker.char ~= murdChar or not tracker.lastPos or dt <= 0 or dt > 0.35 or (pos - tracker.lastPos).Magnitude > 25 then
+	if tracker.char ~= murdChar or not tracker.lastPos or (pos - tracker.lastPos).Magnitude > 25 then
 		Pred.resetTracker(murd, murdChar, murdHRP, murdHum, pos)
 	end
 
-	local safeDt = math.clamp(dt, 1 / 240, 0.12)
+	local safeDt = math.clamp((dt and dt > 0) and dt or (1 / 60), 1 / 240, 0.12)
 	tracker.frameCount = tracker.frameCount + 1
 	tracker.settledFrames = tracker.settledFrames + 1
 
@@ -2091,12 +2060,13 @@ function Pred.update(dt)
 	local mParams = getMapParams()
 	local floorProbe = workspace:Raycast(pos, VEC_DOWN_14, mParams)
 	local humState = murdHum:GetState()
+	local isSeated = (humState == Enum.HumanoidStateType.Seated) or murdHum.Sit
 	local isClimbingOrSwim = humState == Enum.HumanoidStateType.Climbing or humState == Enum.HumanoidStateType.Swimming
 	local exactStand = Pred.getExactStandingOffset(murdHRP, murdHum)
 	local distAboveFloor = floorProbe and (pos.Y - floorProbe.Position.Y) or math.huge
 
 	local isAirborne = false
-	if not isClimbingOrSwim then
+	if not isClimbingOrSwim and not isSeated then
 		if humState == Enum.HumanoidStateType.Freefall
 			or humState == Enum.HumanoidStateType.Jumping
 			or not floorProbe
@@ -2110,10 +2080,12 @@ function Pred.update(dt)
 
 	tracker.isAirborne = isAirborne
 	tracker.isClimbingOrSwim = isClimbingOrSwim
-	tracker.isStopped = (not isAirborne) and (not isClimbingOrSwim)
+	tracker.isStopped = isSeated or (
+		(not isAirborne) and (not isClimbingOrSwim)
 		and rawVelXZ.Magnitude < 1.15
 		and murdHum.MoveDirection.Magnitude < 0.08
 		and (pos - tracker.lastPos).Magnitude < 0.08
+	)
 
 	if not isAirborne and floorProbe and math.abs(rawVel.Y) < 2.0 then
 		local measuredOffset = pos.Y - floorProbe.Position.Y
@@ -2149,7 +2121,7 @@ function Pred.update(dt)
 
 	Pred.updateKalman(pos, rawVelXZ, rawVel.Y, safeDt, isPacketStall, murdHum)
 	Pred.updateParabolic(murdHum, rawVel)
-	Pred.updateStrafe(now, pos, rawVelXZ)
+	Pred.updateStrafe(now, pos)
 	Pred.updatePursuit(murd, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
 	Pred.updateAngular(pos, tracker.parabolic.velXZ, shooterPos, safeDt)
 	Pred.updateCorner(tracker.parabolic.velXZ, safeDt)
@@ -2221,833 +2193,7 @@ function Pred.cycleMode()
 end
 
 -- ============================================================================
--- 4. THROW-TRIGGERED MURDERER KNIFE DODGE LINES + LOCAL KNIFE WALLBANG
--- ============================================================================
-local dodgeState = {
-	aimStart = nil,
-	aimEnd = nil,
-	aimBeam = nil,
-	pending = {},
-	thrown = {},
-}
-
-local knifeWallbangState = {
-	pending = {},
-	active = {},
-	lastThrowClock = 0,
-	lastThrowDir = nil,
-	lastHookHitAt = 0,
-	delivering = false,
-}
-
-local function distToSegment(pt, a, b)
-	local ab = b - a
-	local lenSq = ab:Dot(ab)
-	if lenSq < 1e-6 then
-		return (pt - a).Magnitude
-	end
-	local u = math.clamp((pt - a):Dot(ab) / lenSq, 0, 1)
-	return (pt - (a + ab * u)).Magnitude
-end
-
-local function ensureKnifeAimLine()
-	if dodgeState.aimStart and dodgeState.aimStart.Parent and dodgeState.aimEnd and dodgeState.aimEnd.Parent then
-		return
-	end
-	if dodgeState.aimStart then dodgeState.aimStart:Destroy() end
-	if dodgeState.aimEnd then dodgeState.aimEnd:Destroy() end
-
-	local aimStart, att0 = makeBeamAnchor("ArethusaKnifeAimStart")
-	local aimEnd, att1 = makeBeamAnchor("ArethusaKnifeAimEnd")
-
-	local aimBeam = Instance.new("Beam")
-	aimBeam.Name = "ArethusaKnifeAimBeam"
-	aimBeam.Attachment0 = att0
-	aimBeam.Attachment1 = att1
-	aimBeam.FaceCamera = true
-	aimBeam.LightEmission = 1
-	aimBeam.Width0 = 0.09
-	aimBeam.Width1 = 0.05
-	aimBeam.Color = ColorSequence.new(CONFIG.KnifeWarnColor)
-	aimBeam.Transparency = NumberSequence.new(0.45)
-	aimBeam.Enabled = false
-	aimBeam.Parent = aimStart
-
-	dodgeState.aimStart = aimStart
-	dodgeState.aimEnd = aimEnd
-	dodgeState.aimBeam = aimBeam
-end
-
-local function hideKnifeAimLine()
-	if dodgeState.aimBeam and dodgeState.aimBeam.Enabled then
-		dodgeState.aimBeam.Enabled = false
-	end
-end
-
-local function cleanupThrownKnife(entry)
-	if entry.hl then entry.hl:Destroy() end
-	if entry.originPart then entry.originPart:Destroy() end
-	if entry.curPart then entry.curPart:Destroy() end
-	if entry.endPart then entry.endPart:Destroy() end
-	if entry.impactDot then entry.impactDot:Destroy() end
-end
-
-local function cleanupLocalKnife(entry)
-	if entry.phantom then entry.phantom:Destroy() end
-	if entry.originPart then entry.originPart:Destroy() end
-	if entry.curPart then entry.curPart:Destroy() end
-end
-
-local function getProjectileRootAndPart(desc)
-	if desc:IsA("BasePart") then
-		local p = desc.Parent
-		if p and (p:IsA("Model") or p:IsA("Tool")) and p ~= workspace and not p:FindFirstChildOfClass("Humanoid") then
-			return p, desc
-		end
-		return desc, desc
-	elseif desc:IsA("Model") then
-		if desc:FindFirstChildOfClass("Humanoid") then
-			return nil, nil
-		end
-		local bp = desc.PrimaryPart or desc:FindFirstChildWhichIsA("BasePart", true)
-		return desc, bp
-	end
-	return nil, nil
-end
-
-local function disableKnifeCollisions(rootObj, basePart)
-	if basePart and basePart:IsA("BasePart") and basePart.CanCollide then
-		basePart.CanCollide = false
-	end
-	if rootObj and rootObj ~= basePart then
-		for _, sub in ipairs(rootObj:GetDescendants()) do
-			if sub:IsA("BasePart") and sub.CanCollide then
-				sub.CanCollide = false
-			end
-		end
-	end
-end
-
-local function findKnifeRayPlayerHit(origin, dir, maxDist, radius)
-	local tParams = getTargetsParams()
-	if #tParams.FilterDescendantsInstances == 0 then
-		return nil, nil, nil
-	end
-
-	local rayHit = workspace:Raycast(origin, dir * maxDist, tParams)
-	if rayHit and rayHit.Instance then
-		local model = rayHit.Instance:FindFirstAncestorOfClass("Model")
-		local p = model and Players:GetPlayerFromCharacter(model)
-		if p and p ~= localPlayer and isAlive(p) then
-			return rayHit.Instance, rayHit.Position, p
-		end
-	end
-
-	local bestPart, bestPos, bestPlayer = nil, nil, nil
-	local bestProj = math.huge
-	for _, char in ipairs(tParams.FilterDescendantsInstances) do
-		local model = char:IsA("Model") and char or nil
-		local p = model and Players:GetPlayerFromCharacter(model)
-		if p and p ~= localPlayer and isAlive(p) then
-			local targetPart = model:FindFirstChild("UpperTorso") or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso")
-			if targetPart and targetPart:IsA("BasePart") then
-				local toTarget = targetPart.Position - origin
-				local proj = toTarget:Dot(dir)
-				if proj > 0 and proj <= maxDist and proj < bestProj then
-					local closest = origin + dir * proj
-					if (targetPart.Position - closest).Magnitude <= radius then
-						bestProj = proj
-						bestPart = targetPart
-						bestPos = targetPart.Position
-						bestPlayer = p
-					end
-				end
-			end
-		end
-	end
-
-	return bestPart, bestPos, bestPlayer
-end
-
-local function findKnifePlayerHit(stepFrom, stepTo, radius)
-	local tParams = getTargetsParams()
-	if #tParams.FilterDescendantsInstances == 0 then
-		return nil, nil, nil
-	end
-
-	local seg = stepTo - stepFrom
-	if seg.Magnitude > 0.01 then
-		local directHit = workspace:Raycast(stepFrom, seg, tParams)
-		if directHit and directHit.Instance then
-			local model = directHit.Instance:FindFirstAncestorOfClass("Model")
-			local p = model and Players:GetPlayerFromCharacter(model)
-			if p and p ~= localPlayer and isAlive(p) then
-				return directHit.Instance, directHit.Position, p
-			end
-		end
-	end
-
-	local ovParams = getTargetsOverlapParams()
-	if ovParams and workspace.GetPartBoundsInRadius then
-		local ok, hits = pcall(function()
-			return workspace:GetPartBoundsInRadius(stepTo, radius, ovParams)
-		end)
-		if ok and hits and #hits > 0 then
-			for _, part in ipairs(hits) do
-				local model = part:FindFirstAncestorOfClass("Model")
-				local p = model and Players:GetPlayerFromCharacter(model)
-				if p and p ~= localPlayer and isAlive(p) then
-					return part, part.Position, p
-				end
-			end
-		end
-	end
-
-	return nil, nil, nil
-end
-
-local function findKnifeConfirmPeekCFrame(hitPos, mParams, lParams)
-	local dist = CONFIG.KnifePeekDist
-	for _, yOff in ipairs({0.5, 3.0}) do
-		for step = 0, 11 do
-			local ang = (step / 12) * (math.pi * 2)
-			local cand = Vector3.new(
-				hitPos.X + math.cos(ang) * dist,
-				hitPos.Y + yOff,
-				hitPos.Z + math.sin(ang) * dist
-			)
-			local clearBody = workspace:Raycast(cand + Vector3.new(0, 3.5, 0), Vector3.new(0, -4.0, 0), mParams) == nil
-			if clearBody
-				and workspace:Raycast(cand, hitPos - cand, lParams) == nil
-				and workspace:Raycast(hitPos, cand - hitPos, mParams) == nil
-			then
-				return CFrame.lookAt(cand, Vector3.new(hitPos.X, cand.Y, hitPos.Z))
-			end
-		end
-	end
-	return nil
-end
-
-local function fireMM2KnifeEvents(knife, hitPart)
-	if not knife or not hitPart or not hitPart.Parent then return end
-	local events = knife:FindFirstChild("Events")
-	if events then
-		local ks = events:FindFirstChild("KnifeStabbed")
-		if ks and ks:IsA("RemoteEvent") then
-			pcall(function() ks:FireServer() end)
-		end
-		local ht = events:FindFirstChild("HandleTouched")
-		if ht and ht:IsA("RemoteEvent") then
-			pcall(function() ht:FireServer(hitPart) end)
-		end
-	end
-	local stab = knife:FindFirstChild("Stab")
-	if stab and stab:IsA("RemoteEvent") then
-		pcall(function() stab:FireServer("Down") end)
-	end
-end
-
-local function deliverLocalKnifeHit(entry, hitPart, hitPlayer, hitPos)
-	local ls = ensureLocalState()
-	local myChar, myHRP, myHum = ls.char, ls.hrp, ls.hum
-	if not myChar or not myHRP or not myHum or myHum.Health <= 0 then return end
-
-	local mParams = getMapParams()
-	local behindWall = workspace:Raycast(myHRP.Position, hitPos - myHRP.Position, mParams) ~= nil
-
-	local knife = myChar:FindFirstChild("Knife")
-	local knifeHandle = knife and knife:FindFirstChild("Handle")
-	local realPart = (entry and entry.part and entry.part.Parent) and entry.part or nil
-
-	if realPart then
-		pcall(function()
-			realPart.CFrame = hitPart.CFrame
-			realPart.AssemblyLinearVelocity = Vector3.zero
-			realPart.AssemblyAngularVelocity = Vector3.zero
-		end)
-		if firetouchinterest then
-			pcall(function()
-				firetouchinterest(hitPart, realPart, 0)
-				firetouchinterest(hitPart, realPart, 1)
-			end)
-		end
-	end
-
-	fireMM2KnifeEvents(knife, hitPart)
-	if knifeHandle and firetouchinterest then
-		pcall(function()
-			firetouchinterest(hitPart, knifeHandle, 0)
-			firetouchinterest(hitPart, knifeHandle, 1)
-		end)
-	end
-
-	if behindWall and CONFIG.KnifeWallbangPeek and not knifeWallbangState.delivering then
-		local peekCF = findKnifeConfirmPeekCFrame(hitPos, mParams, getLosParams())
-		if peekCF then
-			knifeWallbangState.delivering = true
-			task.spawn(function()
-				local savedCF = myHRP.CFrame
-				if myHum.Sit then
-					myHum.Sit = false
-				end
-
-				local holding = true
-				local holdConn = RunService.Heartbeat:Connect(function()
-					if holding and myHRP and myHRP.Parent then
-						myHRP.AssemblyLinearVelocity = Vector3.zero
-						myHRP.AssemblyAngularVelocity = Vector3.zero
-						myHRP.CFrame = peekCF
-					end
-				end)
-				task.delay(0.4, function()
-					holding = false
-				end)
-
-				local syncWait = math.clamp(CONFIG.KnifePeekWait + tracker.pingJitter * 0.4, 0.055, 0.105)
-				pcall(function()
-					myHRP.AssemblyLinearVelocity = Vector3.zero
-					myHRP.CFrame = peekCF
-					task.wait(syncWait)
-
-					if hitPart and hitPart.Parent and isAlive(hitPlayer) then
-						local activeKnife = myChar and myChar:FindFirstChild("Knife")
-						local activeHandle = activeKnife and activeKnife:FindFirstChild("Handle")
-						fireMM2KnifeEvents(activeKnife, hitPart)
-						if activeHandle and firetouchinterest then
-							firetouchinterest(hitPart, activeHandle, 0)
-							firetouchinterest(hitPart, activeHandle, 1)
-						end
-						if realPart and realPart.Parent and firetouchinterest then
-							realPart.CFrame = hitPart.CFrame
-							firetouchinterest(hitPart, realPart, 0)
-							firetouchinterest(hitPart, realPart, 1)
-						end
-					end
-					RunService.Heartbeat:Wait()
-					RunService.Heartbeat:Wait()
-				end)
-
-				holding = false
-				holdConn:Disconnect()
-				if myHRP and myHRP.Parent then
-					myHRP.AssemblyLinearVelocity = Vector3.zero
-					myHRP.AssemblyAngularVelocity = Vector3.zero
-					myHRP.CFrame = savedCF
-				end
-				knifeWallbangState.delivering = false
-			end)
-		end
-	end
-
-	notify("Knife", string.format("Hit %s%s", hitPlayer.DisplayName, behindWall and " [WALLBANG]" or ""))
-end
-
-local function promoteLocalKnife(rootObj, basePart, spawnPos, initialDir, initialSpeed)
-	if knifeWallbangState.active[rootObj] then return end
-	if not basePart or not basePart.Parent then return end
-
-	disableKnifeCollisions(rootObj, basePart)
-
-	local curPos = basePart.Position
-	local dir = initialDir
-	if not dir or dir.Magnitude < 0.1 then
-		local d = curPos - (spawnPos or curPos)
-		if d.Magnitude > 0.15 then
-			dir = d.Unit
-		elseif knifeWallbangState.lastThrowDir and (os.clock() - knifeWallbangState.lastThrowClock) < 0.6 then
-			dir = knifeWallbangState.lastThrowDir
-		elseif camera then
-			dir = camera.CFrame.LookVector
-		else
-			dir = basePart.CFrame.LookVector
-		end
-	else
-		dir = dir.Unit
-	end
-
-	local originPart, att0 = makeBeamAnchor("ArethusaLocalKnifeOrigin")
-	local curPart, att1 = makeBeamAnchor("ArethusaLocalKnifeCur")
-	originPart.CFrame = CFrame.new(spawnPos or curPos)
-	curPart.CFrame = CFrame.new(curPos)
-
-	local pierceBeam = Instance.new("Beam")
-	pierceBeam.Name = "ArethusaLocalKnifeBeam"
-	pierceBeam.Attachment0 = att0
-	pierceBeam.Attachment1 = att1
-	pierceBeam.FaceCamera = true
-	pierceBeam.LightEmission = 1
-	pierceBeam.Width0 = 0.12
-	pierceBeam.Width1 = 0.22
-	pierceBeam.Color = ColorSequence.new(CONFIG.LocalKnifePierceColor)
-	pierceBeam.Transparency = NumberSequence.new(0.15)
-	pierceBeam.Parent = originPart
-
-	local now = os.clock()
-	knifeWallbangState.active[rootObj] = {
-		root = rootObj,
-		part = basePart,
-		phantom = nil,
-		origin = spawnPos or curPos,
-		curPos = curPos,
-		dir = dir,
-		speed = math.clamp(initialSpeed or CONFIG.KnifeFlightSpeed, 55, 220),
-		traveled = 0,
-		spawnedAt = now,
-		originPart = originPart,
-		curPart = curPart,
-		beam = pierceBeam,
-		serverLost = false,
-	}
-end
-
-local function promoteThrownKnife(rootObj, basePart, spawnPos, initialDir)
-	if dodgeState.thrown[rootObj] then return end
-	if not basePart or not basePart.Parent then return end
-
-	local curPos = basePart.Position
-	local originPos = spawnPos or curPos
-
-	local murd = cachedMurd
-	local murdChar = murd and murd.Character
-	local murdStart = nil
-	if murdChar then
-		local rHand = murdChar:FindFirstChild("RightHand") or murdChar:FindFirstChild("Right Arm")
-		local head = murdChar:FindFirstChild("Head")
-		local hrp = murdChar:FindFirstChild("HumanoidRootPart")
-		murdStart = (rHand and rHand.Position) or (head and head.Position) or (hrp and hrp.Position)
-		if murdStart and (originPos - murdStart).Magnitude <= 8.5 then
-			originPos = murdStart
-		end
-	end
-
-	local dir = initialDir
-	if not dir or dir.Magnitude < 0.1 then
-		local delta = curPos - originPos
-		if delta.Magnitude > 0.15 then
-			dir = delta.Unit
-		elseif murdChar and murdChar:FindFirstChild("HumanoidRootPart") then
-			dir = murdChar.HumanoidRootPart.CFrame.LookVector
-		else
-			dir = basePart.CFrame.LookVector
-		end
-	else
-		dir = dir.Unit
-	end
-
-	local originPart, attOrigin = makeBeamAnchor("ArethusaThrownOrigin")
-	local curPart, attCur = makeBeamAnchor("ArethusaThrownCur")
-	local endPart, attEnd = makeBeamAnchor("ArethusaThrownEnd")
-
-	originPart.CFrame = CFrame.new(originPos)
-	curPart.CFrame = CFrame.new(curPos)
-
-	local trailBeam = Instance.new("Beam")
-	trailBeam.Name = "ArethusaThrownTrail"
-	trailBeam.Attachment0 = attOrigin
-	trailBeam.Attachment1 = attCur
-	trailBeam.FaceCamera = true
-	trailBeam.LightEmission = 1
-	trailBeam.Width0 = 0.10
-	trailBeam.Width1 = 0.18
-	trailBeam.Color = ColorSequence.new(CONFIG.KnifeTrailColor, CONFIG.KnifeWarnColor)
-	trailBeam.Transparency = NumberSequence.new(0.28)
-	trailBeam.Parent = originPart
-
-	local fwdBeam = Instance.new("Beam")
-	fwdBeam.Name = "ArethusaThrownBeam"
-	fwdBeam.Attachment0 = attCur
-	fwdBeam.Attachment1 = attEnd
-	fwdBeam.FaceCamera = true
-	fwdBeam.LightEmission = 1
-	fwdBeam.Width0 = 0.24
-	fwdBeam.Width1 = 0.14
-	fwdBeam.Color = ColorSequence.new(CONFIG.KnifeWarnColor)
-	fwdBeam.Transparency = NumberSequence.new(0.06)
-	fwdBeam.Parent = curPart
-
-	local impactDot = Instance.new("Part")
-	impactDot.Name = "ArethusaThrownImpact"
-	impactDot.Shape = Enum.PartType.Ball
-	impactDot.Material = Enum.Material.Neon
-	impactDot.Color = CONFIG.KnifeWarnColor
-	impactDot.Transparency = 0.25
-	impactDot.Size = Vector3.new(0.55, 0.55, 0.55)
-	impactDot.Anchored = true
-	impactDot.CanCollide = false
-	impactDot.CanTouch = false
-	impactDot.CanQuery = false
-	impactDot.CastShadow = false
-	impactDot.Parent = workspace
-
-	local bbg = Instance.new("BillboardGui")
-	bbg.Name = "ArethusaThrownTag"
-	bbg.Adornee = basePart
-	bbg.AlwaysOnTop = true
-	bbg.Size = UDim2.fromOffset(120, 20)
-	bbg.StudsOffsetWorldSpace = Vector3.new(0, 1.3, 0)
-	bbg.Parent = curPart
-
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.fromScale(1, 1)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamBold
-	lbl.TextSize = 13
-	lbl.TextColor3 = CONFIG.KnifeWarnColor
-	lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
-	lbl.TextStrokeTransparency = 0.15
-	lbl.Text = "KNIFE"
-	lbl.Parent = bbg
-
-	local hl = Instance.new("Highlight")
-	hl.Name = "ArethusaThrownHL"
-	hl.Adornee = rootObj
-	hl.FillColor = CONFIG.KnifeWarnColor
-	hl.OutlineColor = Color3.new(1, 1, 1)
-	hl.FillTransparency = 0.2
-	hl.OutlineTransparency = 0
-	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	hl.Parent = basePart
-
-	local now = os.clock()
-	dodgeState.thrown[rootObj] = {
-		root = rootObj,
-		part = basePart,
-		throwOrigin = originPos,
-		lastPos = curPos,
-		dir = dir,
-		spawnedAt = now,
-		lastMoveAt = now,
-		originPart = originPart,
-		curPart = curPart,
-		endPart = endPart,
-		impactDot = impactDot,
-		trailBeam = trailBeam,
-		fwdBeam = fwdBeam,
-		lbl = lbl,
-		hl = hl,
-		wasInDanger = false,
-	}
-end
-
-local function isCandidateKnife(desc, rootObj, basePart, ls)
-	if string.sub(desc.Name, 1, 8) == "Arethusa" or desc.Name == "GunDrop" or desc.Name == "Trap" then
-		return false
-	end
-	if string.sub(rootObj.Name, 1, 8) == "Arethusa" or rootObj.Name == "GunDrop" or rootObj.Name == "Trap" then
-		return false
-	end
-	if basePart.Size.Magnitude > 16 then
-		return false
-	end
-
-	local parentModel = basePart:FindFirstAncestorOfClass("Model")
-	if parentModel and parentModel:FindFirstChildOfClass("Humanoid") then
-		return false
-	end
-	if basePart:FindFirstAncestorOfClass("Backpack") or basePart:FindFirstAncestorOfClass("Accessory") or basePart:FindFirstAncestorOfClass("Camera") then
-		return false
-	end
-
-	local nameLower = string.lower(desc.Name)
-	local rootLower = string.lower(rootObj.Name)
-	local parentLower = desc.Parent and string.lower(desc.Parent.Name) or ""
-	local isKnifeNamed = string.find(nameLower, "knife", 1, true)
-		or string.find(nameLower, "blade", 1, true)
-		or string.find(nameLower, "throw", 1, true)
-		or string.find(nameLower, "dagger", 1, true)
-		or string.find(rootLower, "knife", 1, true)
-		or string.find(rootLower, "blade", 1, true)
-		or string.find(rootLower, "throw", 1, true)
-		or string.find(parentLower, "throw", 1, true)
-
-	if not isKnifeNamed then
-		for _, gunToken in ipairs({"bullet", "beam", "ray", "laser", "tracer", "shot"}) do
-			if string.find(nameLower, gunToken, 1, true) or string.find(rootLower, gunToken, 1, true) then
-				return false
-			end
-		end
-	end
-
-	local nearMe = ls.hrp and (basePart.Position - ls.hrp.Position).Magnitude <= 18
-	local murd = cachedMurd
-	local murdHRP = murd and murd.Character and murd.Character:FindFirstChild("HumanoidRootPart")
-	local nearMurd = murdHRP and (basePart.Position - murdHRP.Position).Magnitude <= 20
-
-	return isKnifeNamed or nearMurd or (ls.hasKnife and nearMe)
-end
-
-local function tryTrackThrownKnife(desc)
-	task.defer(function()
-		if not scriptActive or not desc or not desc.Parent then return end
-		local rootObj, basePart = getProjectileRootAndPart(desc)
-		if not rootObj or not basePart or not basePart.Parent then return end
-
-		local ls = ensureLocalState()
-		if not isCandidateKnife(desc, rootObj, basePart, ls) then return end
-
-		local nearMe = ls.hrp and (basePart.Position - ls.hrp.Position).Magnitude <= 18
-		local iAmMurd = ls.hasKnife or (cachedMurd == localPlayer)
-
-		if iAmMurd and nearMe then
-			if not CONFIG.KnifeWallbang then return end
-			if (os.clock() - knifeWallbangState.lastHookHitAt) < 0.12 then return end
-			if knifeWallbangState.active[rootObj] or knifeWallbangState.pending[rootObj] then return end
-
-			disableKnifeCollisions(rootObj, basePart)
-			local vel = basePart.AssemblyLinearVelocity
-			local fallbackOrigin = (ls.rightHand and ls.rightHand.Position) or (ls.hrp and ls.hrp.Position) or basePart.Position
-			if not basePart.Anchored and vel.Magnitude > 12 then
-				promoteLocalKnife(rootObj, basePart, fallbackOrigin, vel.Unit, vel.Magnitude)
-			else
-				knifeWallbangState.pending[rootObj] = {
-					root = rootObj,
-					part = basePart,
-					spawnPos = basePart.Position,
-					fallbackOrigin = fallbackOrigin,
-					spawnTime = os.clock(),
-				}
-			end
-			return
-		end
-
-		if not CONFIG.ShowThrownKnifeLine or iAmMurd then return end
-		if dodgeState.thrown[rootObj] or dodgeState.pending[rootObj] then return end
-
-		local vel = basePart.AssemblyLinearVelocity
-		if not basePart.Anchored and vel.Magnitude > 12 then
-			promoteThrownKnife(rootObj, basePart, basePart.Position, vel.Unit)
-		else
-			dodgeState.pending[rootObj] = {
-				root = rootObj,
-				part = basePart,
-				spawnPos = basePart.Position,
-				spawnTime = os.clock(),
-			}
-		end
-	end)
-end
-
-local function updateLocalKnives(dt)
-	if next(knifeWallbangState.pending) == nil and next(knifeWallbangState.active) == nil then
-		return
-	end
-
-	local now = os.clock()
-	local safeDt = math.clamp(dt, 1 / 240, 0.08)
-
-	for rootObj, pend in pairs(knifeWallbangState.pending) do
-		local part = pend.part
-		if not rootObj.Parent or not part or not part.Parent or (now - pend.spawnTime) > 0.35 then
-			knifeWallbangState.pending[rootObj] = nil
-		else
-			local curPos = part.Position
-			local vel = part.AssemblyLinearVelocity
-			local disp = curPos - pend.spawnPos
-			if vel.Magnitude > 10 then
-				knifeWallbangState.pending[rootObj] = nil
-				promoteLocalKnife(rootObj, part, pend.fallbackOrigin, vel.Unit, vel.Magnitude)
-			elseif disp.Magnitude > 0.30 then
-				knifeWallbangState.pending[rootObj] = nil
-				promoteLocalKnife(rootObj, part, pend.fallbackOrigin, disp.Unit, disp.Magnitude / math.max(0.016, now - pend.spawnTime))
-			elseif (now - pend.spawnTime) > 0.08 and knifeWallbangState.lastThrowDir and (now - knifeWallbangState.lastThrowClock) < 0.6 then
-				knifeWallbangState.pending[rootObj] = nil
-				promoteLocalKnife(rootObj, part, pend.fallbackOrigin, knifeWallbangState.lastThrowDir, CONFIG.KnifeFlightSpeed)
-			end
-		end
-	end
-
-	for rootObj, entry in pairs(knifeWallbangState.active) do
-		if entry.traveled >= CONFIG.KnifeMaxRange or (now - entry.spawnedAt) > 2.8 then
-			cleanupLocalKnife(entry)
-			knifeWallbangState.active[rootObj] = nil
-		else
-			local prevPos = entry.curPos
-			local part = entry.part
-			local realAlive = (not entry.serverLost) and rootObj and rootObj.Parent and part and part.Parent
-
-			if realAlive then
-				disableKnifeCollisions(entry.root, part)
-				local vel = part.AssemblyLinearVelocity
-				local disp = part.Position - prevPos
-
-				if vel.Magnitude > 12 then
-					entry.dir = vel.Unit
-					entry.speed = math.clamp(vel.Magnitude, 55, 220)
-					entry.curPos = part.Position
-				elseif disp.Magnitude > 0.15 then
-					entry.dir = disp.Unit
-					entry.speed = math.clamp(disp.Magnitude / safeDt, 55, 220)
-					entry.curPos = part.Position
-				else
-					entry.serverLost = true
-				end
-			else
-				entry.serverLost = true
-			end
-
-			if entry.serverLost then
-				local stepDist = entry.speed * safeDt
-				entry.curPos = prevPos + entry.dir * stepDist
-				if not entry.phantom then
-					local p = Instance.new("Part")
-					p.Name = "ArethusaLocalKnifeProxy"
-					p.Shape = Enum.PartType.Ball
-					p.Material = Enum.Material.Neon
-					p.Color = CONFIG.LocalKnifePierceColor
-					p.Size = Vector3.new(0.45, 0.45, 1.3)
-					p.Anchored = true
-					p.CanCollide = false
-					p.CanTouch = false
-					p.CanQuery = false
-					p.CastShadow = false
-					p.Parent = workspace
-					entry.phantom = p
-				end
-				entry.phantom.CFrame = CFrame.lookAt(entry.curPos, entry.curPos + entry.dir)
-			end
-
-			entry.traveled = entry.traveled + (entry.curPos - prevPos).Magnitude
-			entry.originPart.CFrame = CFrame.new(entry.origin)
-			entry.curPart.CFrame = CFrame.new(entry.curPos)
-
-			local hitPart, hitPos, hitPlayer = findKnifePlayerHit(prevPos, entry.curPos, CONFIG.KnifeHitRadius)
-			if hitPart and hitPlayer then
-				deliverLocalKnifeHit(entry, hitPart, hitPlayer, hitPos or hitPart.Position)
-				cleanupLocalKnife(entry)
-				knifeWallbangState.active[rootObj] = nil
-			end
-		end
-	end
-end
-
-local function updateKnifeLines(dt)
-	updateLocalKnives(dt)
-
-	local hasPending = next(dodgeState.pending) ~= nil
-	local hasThrown = next(dodgeState.thrown) ~= nil
-	if not CONFIG.ShowKnifeAimLine and not hasPending and not hasThrown then
-		hideKnifeAimLine()
-		return
-	end
-
-	local now = os.clock()
-	local myHRP = ensureLocalState().hrp
-	local mParams = getMapParams()
-
-	if hasPending then
-		for rootObj, pend in pairs(dodgeState.pending) do
-			local part = pend.part
-			if not rootObj.Parent or not part or not part.Parent or (now - pend.spawnTime) > 0.38 then
-				dodgeState.pending[rootObj] = nil
-			else
-				local curPos = part.Position
-				local vel = part.AssemblyLinearVelocity
-				local disp = curPos - pend.spawnPos
-				if vel.Magnitude > 10 then
-					dodgeState.pending[rootObj] = nil
-					promoteThrownKnife(rootObj, part, pend.spawnPos, vel.Unit)
-				elseif disp.Magnitude > 0.45 then
-					dodgeState.pending[rootObj] = nil
-					promoteThrownKnife(rootObj, part, pend.spawnPos, disp.Unit)
-				end
-			end
-		end
-	end
-
-	if CONFIG.ShowKnifeAimLine and tracker.char and tracker.hrp and tracker.hrp.Parent and tracker.char:FindFirstChild("Knife") then
-		ensureKnifeAimLine()
-		local head = tracker.char:FindFirstChild("Head")
-		local origin = head and head.Position or (tracker.hrp.Position + Vector3.new(0, 1.5, 0))
-		local dir = tracker.hrp.CFrame.LookVector
-		local hit = workspace:Raycast(origin, dir * CONFIG.KnifeLineRange, mParams)
-		local endPos = hit and hit.Position or (origin + dir * CONFIG.KnifeLineRange)
-
-		dodgeState.aimStart.CFrame = CFrame.new(origin)
-		dodgeState.aimEnd.CFrame = CFrame.new(endPos)
-
-		local inDanger = myHRP and distToSegment(myHRP.Position, origin, endPos) <= CONFIG.DangerProximity
-		dodgeState.aimBeam.Width0 = inDanger and 0.22 or 0.09
-		dodgeState.aimBeam.Width1 = inDanger and 0.14 or 0.04
-		dodgeState.aimBeam.Transparency = NumberSequence.new(inDanger and 0.08 or 0.50)
-		dodgeState.aimBeam.Enabled = true
-	else
-		hideKnifeAimLine()
-	end
-
-	if hasThrown then
-		for rootObj, entry in pairs(dodgeState.thrown) do
-			local part = entry.part
-			if not rootObj.Parent or not part or not part.Parent or (now - entry.spawnedAt) > 3.5 then
-				cleanupThrownKnife(entry)
-				dodgeState.thrown[rootObj] = nil
-			else
-				local curPos = part.Position
-				local vel = part.AssemblyLinearVelocity
-				local disp = curPos - entry.lastPos
-				entry.lastPos = curPos
-
-				if vel.Magnitude > 8 then
-					entry.dir = vel.Unit
-					entry.lastMoveAt = now
-				elseif disp.Magnitude > 0.08 then
-					entry.dir = entry.dir:Lerp(disp.Unit, 0.75).Unit
-					entry.lastMoveAt = now
-				end
-
-				if (now - entry.lastMoveAt) > 0.28 then
-					cleanupThrownKnife(entry)
-					dodgeState.thrown[rootObj] = nil
-				else
-					local hit = workspace:Raycast(curPos, entry.dir * CONFIG.KnifeLineRange, mParams)
-					local endPos = hit and hit.Position or (curPos + entry.dir * CONFIG.KnifeLineRange)
-
-					entry.originPart.CFrame = CFrame.new(entry.throwOrigin)
-					entry.curPart.CFrame = CFrame.new(curPos)
-					entry.endPart.CFrame = CFrame.new(endPos)
-					entry.impactDot.CFrame = CFrame.new(endPos)
-
-					local dFwd = myHRP and distToSegment(myHRP.Position, curPos, endPos) or 999
-					local dTrail = myHRP and distToSegment(myHRP.Position, entry.throwOrigin, curPos) or 999
-					local minDist = math.min(dFwd, dTrail)
-					local inDanger = minDist <= CONFIG.DangerProximity
-
-					if inDanger then
-						local pulse = 0.5 + 0.5 * math.sin(now * 24)
-						local warnCol = CONFIG.KnifeWarnColor:Lerp(CONFIG.KnifeDangerColor, pulse)
-						entry.fwdBeam.Color = ColorSequence.new(warnCol)
-						entry.impactDot.Color = warnCol
-						entry.lbl.TextColor3 = warnCol
-						entry.lbl.Text = string.format("DODGE! %.1fm", minDist)
-						if not entry.wasInDanger then
-							entry.wasInDanger = true
-							entry.fwdBeam.Width0 = 0.34
-							entry.fwdBeam.Width1 = 0.24
-							entry.fwdBeam.Transparency = NumberSequence.new(0.02)
-							entry.trailBeam.Width0 = 0.16
-							entry.trailBeam.Width1 = 0.28
-							entry.impactDot.Size = Vector3.new(0.85, 0.85, 0.85)
-						end
-					elseif entry.wasInDanger then
-						entry.wasInDanger = false
-						entry.fwdBeam.Width0 = 0.22
-						entry.fwdBeam.Width1 = 0.12
-						entry.fwdBeam.Color = ColorSequence.new(CONFIG.KnifeWarnColor)
-						entry.fwdBeam.Transparency = NumberSequence.new(0.08)
-						entry.trailBeam.Width0 = 0.10
-						entry.trailBeam.Width1 = 0.16
-						entry.impactDot.Color = CONFIG.KnifeWarnColor
-						entry.impactDot.Size = Vector3.new(0.55, 0.55, 0.55)
-						entry.lbl.TextColor3 = CONFIG.KnifeWarnColor
-						entry.lbl.Text = "KNIFE"
-					end
-				end
-			end
-		end
-	end
-end
-
--- ============================================================================
--- 5. ZERO-LAG PERSISTENT ESP CACHE (HIGHLIGHT + ROLE TAG)
+-- 4. ZERO-LAG PERSISTENT ESP CACHE (HIGHLIGHT + ROLE TAG)
 -- ============================================================================
 local espCache = {}
 
@@ -3116,6 +2262,7 @@ local function getOrCreatePlayerESP(char)
 		lastText = "",
 		head = char:FindFirstChild("Head"),
 		hrp = char:FindFirstChild("HumanoidRootPart"),
+		hum = char:FindFirstChildOfClass("Humanoid"),
 	}
 	espCache[char] = cached
 	return cached
@@ -3142,67 +2289,78 @@ local function syncRoles()
 			local char = p.Character
 			local cached = getOrCreatePlayerESP(char)
 			if cached then
-				local adornee, worldOffset = getBillboardAnchor(char, cached)
-				if cached.bbg.Adornee ~= adornee then
-					cached.bbg.Adornee = adornee
-					cached.bbg.StudsOffsetWorldSpace = worldOffset
-				end
+				local hum = (cached.hum and cached.hum.Parent == char) and cached.hum or char:FindFirstChildOfClass("Humanoid")
+				cached.hum = hum
+				if not hum or hum.Health <= 0 then
+					if cached.hl.Enabled then cached.hl.Enabled = false end
+					if cached.bbg.Enabled then cached.bbg.Enabled = false end
+				else
+					if not cached.hl.Enabled then cached.hl.Enabled = true end
 
-				local newRole = (p == murd and "MURDERER")
-					or (p == hero and "HERO")
-					or (p == sher and "SHERIFF")
-					or "INNOCENT"
-
-				local hrp = (cached.hrp and cached.hrp.Parent == char) and cached.hrp or char:FindFirstChild("HumanoidRootPart")
-				cached.hrp = hrp
-				local distStr = (myHRP and hrp) and string.format(" · %dm", math.round((hrp.Position - myHRP.Position).Magnitude)) or ""
-
-				if cached.role ~= newRole then
-					cached.role = newRole
-					if newRole == "MURDERER" then
-						local col = Color3.fromRGB(255, 30, 30)
-						cached.hl.FillColor = col
-						cached.hl.OutlineColor = col
-						cached.tl.TextColor3 = col
-						cached.bbg.Enabled = true
-					elseif newRole == "HERO" then
-						local col = CONFIG.HeroColor
-						cached.hl.FillColor = col
-						cached.hl.OutlineColor = col
-						cached.tl.TextColor3 = col
-						cached.bbg.Enabled = true
-					elseif newRole == "SHERIFF" then
-						local col = Color3.fromRGB(0, 160, 255)
-						cached.hl.FillColor = col
-						cached.hl.OutlineColor = col
-						cached.tl.TextColor3 = col
-						cached.bbg.Enabled = true
-					else
-						local col = Color3.fromRGB(50, 255, 50)
-						cached.hl.FillColor = col
-						cached.hl.OutlineColor = col
-						cached.bbg.Enabled = false
+					local adornee, worldOffset = getBillboardAnchor(char, cached)
+					if cached.bbg.Adornee ~= adornee then
+						cached.bbg.Adornee = adornee
+						cached.bbg.StudsOffsetWorldSpace = worldOffset
 					end
-				end
 
-				if newRole ~= "INNOCENT" then
-					local nextText
-					if newRole == "MURDERER" then
-						local armedTag = char:FindFirstChild("Knife") and " [KNIFE]" or ""
-						local losTag = ""
-						if iHaveGun and tracker.player == p then
-							losTag = tracker.hasLOS and " [CLEAR]"
-								or (tracker.wallbangReady and " [WALLBANG]" or " [COVER]")
+					local newRole = (p == murd and "MURDERER")
+						or (p == hero and "HERO")
+						or (p == sher and "SHERIFF")
+						or "INNOCENT"
+
+					local hrp = (cached.hrp and cached.hrp.Parent == char) and cached.hrp or char:FindFirstChild("HumanoidRootPart")
+					cached.hrp = hrp
+					local distStr = (myHRP and hrp) and string.format(" · %dm", math.round((hrp.Position - myHRP.Position).Magnitude)) or ""
+
+					if cached.role ~= newRole then
+						cached.role = newRole
+						if newRole == "MURDERER" then
+							local col = Color3.fromRGB(255, 30, 30)
+							cached.hl.FillColor = col
+							cached.hl.OutlineColor = col
+							cached.tl.TextColor3 = col
+							cached.bbg.Enabled = true
+						elseif newRole == "HERO" then
+							local col = CONFIG.HeroColor
+							cached.hl.FillColor = col
+							cached.hl.OutlineColor = col
+							cached.tl.TextColor3 = col
+							cached.bbg.Enabled = true
+						elseif newRole == "SHERIFF" then
+							local col = Color3.fromRGB(0, 160, 255)
+							cached.hl.FillColor = col
+							cached.hl.OutlineColor = col
+							cached.tl.TextColor3 = col
+							cached.bbg.Enabled = true
+						else
+							local col = Color3.fromRGB(50, 255, 50)
+							cached.hl.FillColor = col
+							cached.hl.OutlineColor = col
+							cached.bbg.Enabled = false
 						end
-						nextText = "MURDERER" .. armedTag .. distStr .. losTag
-					elseif newRole == "HERO" then
-						nextText = "HERO" .. distStr
-					else
-						nextText = "SHERIFF" .. distStr
+					elseif newRole ~= "INNOCENT" and not cached.bbg.Enabled then
+						cached.bbg.Enabled = true
 					end
-					if cached.lastText ~= nextText then
-						cached.lastText = nextText
-						cached.tl.Text = nextText
+
+					if newRole ~= "INNOCENT" then
+						local nextText
+						if newRole == "MURDERER" then
+							local armedTag = char:FindFirstChild("Knife") and " [KNIFE]" or ""
+							local losTag = ""
+							if iHaveGun and tracker.player == p then
+								losTag = tracker.hasLOS and " [CLEAR]"
+									or (tracker.wallbangReady and " [WALLBANG]" or " [COVER]")
+							end
+							nextText = "MURDERER" .. armedTag .. distStr .. losTag
+						elseif newRole == "HERO" then
+							nextText = "HERO" .. distStr
+						else
+							nextText = "SHERIFF" .. distStr
+						end
+						if cached.lastText ~= nextText then
+							cached.lastText = nextText
+							cached.tl.Text = nextText
+						end
 					end
 				end
 			end
@@ -3211,10 +2369,10 @@ local function syncRoles()
 end
 
 task.spawn(function()
-	local remotes = game:GetService("ReplicatedStorage"):WaitForChild("Remotes", 10)
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
 	local gp = remotes and remotes:WaitForChild("Gameplay", 10)
 	local pdc = gp and gp:WaitForChild("PlayerDataChanged", 10)
-	if pdc then
+	if pdc and scriptActive then
 		table.insert(connections, pdc.OnClientEvent:Connect(function(data)
 			playerData = data or {}
 			local foundSheriff = nil
@@ -3239,7 +2397,19 @@ local function addPlayerConn(p, conn)
 	return conn
 end
 
+local function clearPlayerCharConns(p)
+	local list = playerCharConns[p]
+	if list then
+		for i = #list, 1, -1 do
+			list[i]:Disconnect()
+			list[i] = nil
+		end
+	end
+end
+
 local function clearPlayerConns(p)
+	clearPlayerCharConns(p)
+	playerCharConns[p] = nil
 	local list = playerConns[p]
 	if list then
 		for _, conn in ipairs(list) do
@@ -3265,23 +2435,31 @@ end
 
 local function hookPlayer(p)
 	clearPlayerConns(p)
+	playerCharConns[p] = {}
 	addPlayerConn(p, p.CharacterAdded:Connect(function(char)
+		clearPlayerCharConns(p)
 		filterDirty = true
-		addPlayerConn(p, char.ChildAdded:Connect(function(c)
-			if c:IsA("Tool") then
-				rolesDirty = true
-			end
-		end))
-		addPlayerConn(p, char.ChildRemoved:Connect(function(c)
-			if c:IsA("Tool") then
-				rolesDirty = true
-			end
-		end))
+		local cList = playerCharConns[p]
+		if cList then
+			table.insert(cList, char.ChildAdded:Connect(function(c)
+				if c:IsA("Tool") then
+					rolesDirty = true
+				end
+			end))
+			table.insert(cList, char.ChildRemoved:Connect(function(c)
+				if c:IsA("Tool") then
+					rolesDirty = true
+				end
+			end))
+		end
 		task.wait(0.2)
-		filterDirty = true
-		rolesDirty = true
+		if scriptActive and p.Parent then
+			filterDirty = true
+			rolesDirty = true
+		end
 	end))
 	addPlayerConn(p, p.CharacterRemoving:Connect(function(char)
+		clearPlayerCharConns(p)
 		removePlayerESP(char)
 		filterDirty = true
 	end))
@@ -3309,7 +2487,7 @@ table.insert(connections, Players.PlayerRemoving:Connect(function(p)
 end))
 
 -- ============================================================================
--- 6. ZERO-FREEZE FPS BOOSTER + TRAP & GUN DROP ROUTER
+-- 5. ZERO-FREEZE FPS BOOSTER + TRAP & GUN DROP ROUTER
 -- ============================================================================
 local function isArethusaObj(inst)
 	return string.sub(inst.Name, 1, 8) == "Arethusa" or inst.Name == "GunAuraLayingCylinder"
@@ -3376,9 +2554,10 @@ local function applyTrapESP(desc)
 end
 
 -- ============================================================================
--- 7. DROPPED GUN AURA + BILLBOARD TEXT + LOOP-TELEPORT GRABBER
+-- 6. DROPPED GUN AURA + BILLBOARD TEXT + LOOP-TELEPORT GRABBER
 -- ============================================================================
 local auraConn = nil
+local lastPullAt = 0
 
 local function resolveGunPart(gunDrop)
 	if not gunDrop then return nil end
@@ -3447,6 +2626,7 @@ local function setupGunAura(gunDrop)
 	if not gunDrop or not gunDrop.Parent then return end
 	cleanupGunAura()
 	activeGunDrop = gunDrop
+	lastPullAt = 0
 	filterDirty = true
 
 	for _, oldName in ipairs({"ArethusaGunHL", "ArethusaGunTag"}) do
@@ -3559,18 +2739,23 @@ local function setupGunAura(gunDrop)
 			tl.Text = string.format("GUN DROP · %dm", roundedDist)
 		end
 
+		local now = os.clock()
 		if gunGrabActive then
-			pullGunDropToPlayer(activeGunDrop, hrp)
+			if (now - lastPullAt) >= 0.05 then
+				lastPullAt = now
+				pullGunDropToPlayer(activeGunDrop, hrp)
+			end
 			return
 		end
 
 		local flatDist = (Vector2.new(hrp.Position.X, hrp.Position.Z) - Vector2.new(currentGunPos.X, currentGunPos.Z)).Magnitude
 		local vertDist = math.abs(hrp.Position.Y - currentGunPos.Y)
 
-		if flatDist <= CONFIG.GunAuraRadius and vertDist <= 8 then
+		if flatDist <= CONFIG.GunAuraRadius and vertDist <= 8 and (now - lastPullAt) >= 0.08 then
 			local toGunVector = currentGunPos - hrp.Position
 			local obstruction = workspace:Raycast(hrp.Position, toGunVector, getMapParams())
 			if not obstruction then
+				lastPullAt = now
 				pullGunDropToPlayer(activeGunDrop, hrp)
 			end
 		end
@@ -3609,7 +2794,11 @@ table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 		setupGunAura(desc)
 		return
 	elseif name == "Trap" then
-		applyTrapESP(desc)
+		task.defer(function()
+			if scriptActive and desc.Parent then
+				applyTrapESP(desc)
+			end
+		end)
 		return
 	end
 
@@ -3620,36 +2809,22 @@ table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 		return
 	end
 
-	if not (desc:IsA("BasePart") or desc:IsA("Model")) then
-		return
-	end
-
 	if desc.Parent and desc.Parent.Name == "GunDrop" and not activeGunDrop then
 		setupGunAura(desc.Parent)
-		return
 	end
-
-	tryTrackThrownKnife(desc)
 end))
 
 table.insert(connections, workspace.DescendantRemoving:Connect(function(desc)
 	if desc == activeGunDrop then
 		cleanupGunAura()
-	elseif dodgeState.thrown[desc] then
-		cleanupThrownKnife(dodgeState.thrown[desc])
-		dodgeState.thrown[desc] = nil
-	elseif desc.Parent and dodgeState.thrown[desc.Parent] and dodgeState.thrown[desc.Parent].part == desc then
-		cleanupThrownKnife(dodgeState.thrown[desc.Parent])
-		dodgeState.thrown[desc.Parent] = nil
 	end
-	dodgeState.pending[desc] = nil
-	knifeWallbangState.pending[desc] = nil
 end))
 
 applyFPSBooster()
 task.spawn(function()
 	local descendants = workspace:GetDescendants()
 	for i, desc in ipairs(descendants) do
+		if not scriptActive then break end
 		local name = desc.Name
 		if name == "GunDrop" and not activeGunDrop then
 			setupGunAura(desc)
@@ -3667,7 +2842,7 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- 8. SHOT TRACER, REMOTE RESOLVER, COLLINEAR UNMISSABLE SYNC & KNIFE THROW HOOK
+-- 7. SHOT TRACER, REMOTE RESOLVER & COLLINEAR UNMISSABLE SYNC
 -- ============================================================================
 local isShooting = false
 local lastFailedAutoPeek = 0
@@ -3782,60 +2957,6 @@ local function findWallExitOrigin(originPos, targetPos, lParams)
 	return targetPos + dirToOrigin * 1.5
 end
 
-pcall(function()
-	if hookmetamethod and getnamecallmethod and checkcaller then
-		local oldNamecall
-		oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-			if scriptActive
-				and CONFIG.KnifeWallbang
-				and not checkcaller()
-				and getnamecallmethod() == "FireServer"
-				and self.Name == "KnifeThrown"
-			then
-				local args = { ... }
-				local originArg = args[1]
-				local targetArg = args[2]
-				local originPos = (typeof(originArg) == "CFrame") and originArg.Position
-					or (typeof(originArg) == "Vector3" and originArg)
-				local targetPos = (typeof(targetArg) == "CFrame") and targetArg.Position
-					or (typeof(targetArg) == "Vector3" and targetArg)
-
-				if originPos and targetPos then
-					local throwDelta = targetPos - originPos
-					local throwDir = (throwDelta.Magnitude > 0.05) and throwDelta.Unit
-						or (camera and camera.CFrame.LookVector or Vector3.new(0, 0, -1))
-					local hitPart, hitPos, hitPlayer = findKnifeRayPlayerHit(originPos, throwDir, CONFIG.KnifeMaxRange, CONFIG.KnifeHitRadius)
-
-					if not hitPart and camera then
-						local camDelta = targetPos - camera.CFrame.Position
-						if camDelta.Magnitude > 0.25 then
-							hitPart, hitPos, hitPlayer = findKnifeRayPlayerHit(camera.CFrame.Position, camDelta.Unit, CONFIG.KnifeMaxRange, CONFIG.KnifeHitRadius)
-						end
-					end
-
-					if hitPart and hitPlayer and hitPos then
-						knifeWallbangState.lastHookHitAt = os.clock()
-						local mParams = getMapParams()
-						local behindWall = workspace:Raycast(originPos, hitPos - originPos, mParams) ~= nil
-						if behindWall then
-							local pushedOrigin = findWallExitOrigin(originPos, hitPos, getLosParams())
-							args[1] = (typeof(originArg) == "CFrame") and CFrame.lookAt(pushedOrigin, hitPos) or pushedOrigin
-							args[2] = (typeof(targetArg) == "CFrame") and CFrame.new(hitPos) or hitPos
-						end
-
-						task.spawn(function()
-							spawnShotLine(originPos, hitPos, behindWall)
-							deliverLocalKnifeHit(nil, hitPart, hitPlayer, hitPos)
-						end)
-						return oldNamecall(self, table.unpack(args))
-					end
-				end
-			end
-			return oldNamecall(self, ...)
-		end)
-	end
-end)
-
 local function getGunReloadTime(gun)
 	if gun then
 		for _, attr in ipairs({"ReloadTime", "Cooldown", "ShootCooldown", "FireRate"}) do
@@ -3885,6 +3006,7 @@ end
 local function resolveGunShooter(gun)
 	if not gun then return nil, nil end
 
+	-- MM2 Gun contains a folder/script named "KnifeLocal" housing CreateBeam
 	local knifeLocal = gun:FindFirstChild("KnifeLocal")
 	if knifeLocal then
 		local cb = knifeLocal:FindFirstChild("CreateBeam")
@@ -3969,11 +3091,11 @@ local function isValidPeekCandidate(cand, targetPos, mParams, lParams)
 		and not isLineBlockedByInnocent(cand, targetPos)
 end
 
-local function findCollinearPeekCFrame(myHRP, targetPos, velXZ, mParams, lParams, allowLocalStep)
+local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParams, lParams, allowLocalStep, allowRingPeek)
 	local myPos = myHRP.Position
 
 	local velDir, velSpd = Pred.safeUnitXZ(velXZ or Vector3.zero)
-	if velSpd > 1.2 then
+	if velSpd > 1.2 and (allowLocalStep or allowRingPeek) then
 		local baseD = CONFIG.UnmissableSyncDist
 		for _, dist in ipairs({ baseD, baseD + 3.0, math.max(7.5, baseD - 2.0) }) do
 			for _, sign in ipairs({ -1, 1 }) do
@@ -4004,7 +3126,8 @@ local function findCollinearPeekCFrame(myHRP, targetPos, velXZ, mParams, lParams
 
 		for _, off in ipairs(localOffsets) do
 			local cand = myPos + off
-			if isClearFromOrigin(myPos, cand, mParams)
+			if (cand - targetPos).Magnitude >= 4.5
+				and isClearFromOrigin(myPos, cand, mParams)
 				and hasOpenClearance(cand, mParams)
 				and isClearFromOrigin(cand, targetPos, lParams)
 				and not isLineBlockedByInnocent(cand, targetPos)
@@ -4014,27 +3137,41 @@ local function findCollinearPeekCFrame(myHRP, targetPos, velXZ, mParams, lParams
 		end
 	end
 
-	if not CONFIG.WallbangBlinkPeek and not CONFIG.UnmissableSync then
+	if not allowRingPeek then
 		return nil
 	end
+
+	local murdLookFlat = Pred.safeUnitXZ(murdLook or Vector3.new(0, 0, -1))
+	local backCand = nil
+	local fallbackCand = nil
 
 	for _, radius in ipairs({ CONFIG.UnmissableSyncDist, CONFIG.WallbangStandOffMin, 15, CONFIG.WallbangStandOffMax }) do
 		for _, yOff in ipairs({ 0.3, 3.2, 6.5 }) do
 			for step = 0, 11 do
 				local ang = (step / 12) * (math.pi * 2)
+				local cosA, sinA = math.cos(ang), math.sin(ang)
 				local cand = Vector3.new(
-					targetPos.X + math.cos(ang) * radius,
+					targetPos.X + cosA * radius,
 					targetPos.Y + yOff,
-					targetPos.Z + math.sin(ang) * radius
+					targetPos.Z + sinA * radius
 				)
 				if isValidPeekCandidate(cand, targetPos, mParams, lParams) then
-					return CFrame.lookAt(cand, Vector3.new(targetPos.X, cand.Y, targetPos.Z))
+					local cf = CFrame.lookAt(cand, Vector3.new(targetPos.X, cand.Y, targetPos.Z))
+					local dirFromMurd = Vector3.new(cosA, 0, sinA)
+					if murdLookFlat.Magnitude < 0.5 or dirFromMurd:Dot(murdLookFlat) <= -0.15 then
+						backCand = cf
+						break
+					elseif not fallbackCand then
+						fallbackCand = cf
+					end
 				end
 			end
+			if backCand then break end
 		end
+		if backCand then break end
 	end
 
-	return nil
+	return backCand or fallbackCand
 end
 
 local function shootMurderer(silentNoNotify)
@@ -4064,6 +3201,10 @@ local function shootMurderer(silentNoNotify)
 			return
 		end
 
+		if not char.Parent or not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then
+			return
+		end
+
 		local remoteKind, gunRemote = resolveGunShooter(gun)
 		if not remoteKind or not gunRemote then
 			if not silentNoNotify then
@@ -4075,7 +3216,8 @@ local function shootMurderer(silentNoNotify)
 		localState.dirty = true
 		Pred.solveFinalAim(0, true, false)
 
-		local murdHRP = murd.Character:FindFirstChild("HumanoidRootPart") or murd.Character:FindFirstChild("UpperTorso")
+		local murdChar = murd.Character
+		local murdHRP = murdChar and (murdChar:FindFirstChild("HumanoidRootPart") or murdChar:FindFirstChild("UpperTorso"))
 		if not murdHRP then return end
 
 		local targetPos = tracker.aimPos or murdHRP.Position
@@ -4087,7 +3229,7 @@ local function shootMurderer(silentNoNotify)
 		if remoteKind == "Shoot" then
 			local fireOrigin = originPos
 			local velDir, velSpd = Pred.safeUnitXZ(tracker.parabolic.velXZ)
-			if CONFIG.UnmissableSync and velSpd > 1.2 then
+			if CONFIG.UnmissableSync and velSpd > 1.2 and (tracker.hasLOS or CONFIG.Wallbang) then
 				local candOrigin = targetPos - velDir * 4.5
 				if isClearFromOrigin(candOrigin, targetPos, getLosParams()) and not isLineBlockedByInnocent(candOrigin, targetPos) then
 					fireOrigin = candOrigin
@@ -4112,11 +3254,21 @@ local function shootMurderer(silentNoNotify)
 			local murdDist = (targetPos - originPos).Magnitude
 			local murdSpd = tracker.parabolic.velXZ.Magnitude
 			local needsWallbang = (not tracker.hasLOS) and CONFIG.Wallbang
-			local needsUnmissable = CONFIG.UnmissableSync and (murdDist > 11.5 or murdSpd > 4.0 or tracker.isAirborne)
+			local needsUnmissable = CONFIG.UnmissableSync and (tracker.hasLOS or CONFIG.Wallbang) and (murdDist > 11.5 or murdSpd > 4.0 or tracker.isAirborne)
 
 			local peekCF = nil
 			if needsWallbang or needsUnmissable then
-				peekCF = findCollinearPeekCFrame(myHRP, targetPos, tracker.parabolic.velXZ, getMapParams(), getLosParams(), not needsUnmissable)
+				local allowRing = (needsWallbang and CONFIG.WallbangBlinkPeek) or (needsUnmissable and (tracker.hasLOS or CONFIG.Wallbang))
+				peekCF = findCollinearPeekCFrame(
+					myHRP,
+					murdHRP.CFrame.LookVector,
+					targetPos,
+					tracker.parabolic.velXZ,
+					getMapParams(),
+					getLosParams(),
+					not needsWallbang,
+					allowRing
+				)
 				if not peekCF and needsWallbang and silentNoNotify then
 					lastFailedAutoPeek = os.clock()
 					return
@@ -4152,10 +3304,11 @@ local function shootMurderer(silentNoNotify)
 					myHRP.CFrame = peekCF
 					task.wait(peekSync)
 
-					if not isAlive(murd) then return end
-					Pred.solveFinalAim(0, true, false, { peekCF.Position })
+					if not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then return end
+					Pred.solveFinalAim(0, true, true, { peekCF.Position })
 					local freshTarget = tracker.aimPos or targetPos
-					if not isLineBlockedByInnocent(peekCF.Position, freshTarget) then
+					local losOk = tracker.hasLOS or (not silentNoNotify)
+					if losOk and not isLineBlockedByInnocent(peekCF.Position, freshTarget) then
 						shotVisualTarget = freshTarget
 						cooldownTotal = reloadSec
 						cooldownEnd = os.clock() + reloadSec
@@ -4163,6 +3316,8 @@ local function shootMurderer(silentNoNotify)
 						fireGunRemoteAsync("CreateBeam", gunRemote, peekCF.Position, freshTarget)
 						RunService.Heartbeat:Wait()
 						RunService.Heartbeat:Wait()
+					elseif silentNoNotify then
+						lastFailedAutoPeek = os.clock()
 					end
 				end)
 
@@ -4200,7 +3355,7 @@ local function shootMurderer(silentNoNotify)
 end
 
 -- ============================================================================
--- 9. ON-SCREEN BUTTONS (CROSSHAIR SHOOT + REVOLVER GUN-GRAB + LOADING BAR)
+-- 8. ON-SCREEN BUTTONS (CROSSHAIR SHOOT + REVOLVER GUN-GRAB + LOADING BAR)
 -- ============================================================================
 local screenGui, shootBtn, revolverBtn, cooldownBarBg, cooldownBarFill
 local setCrosshairTransparency, setRevolverVisual, applyState
@@ -4531,11 +3686,18 @@ do
 		btn.innerCircle.Size = UDim2.fromOffset(innerIdleD, innerIdleD)
 	end
 
+	local hookedJumpBtn = nil
 	local function syncLayout()
 		local pGui = localPlayer:FindFirstChildOfClass("PlayerGui")
 		local tGui = pGui and pGui:FindFirstChild("TouchGui")
 		local cFrame = tGui and tGui:FindFirstChild("TouchControlFrame")
 		local jBtn = cFrame and cFrame:FindFirstChild("JumpButton")
+
+		if jBtn and jBtn ~= hookedJumpBtn then
+			hookedJumpBtn = jBtn
+			table.insert(connections, jBtn:GetPropertyChangedSignal("AbsolutePosition"):Connect(syncLayout))
+			table.insert(connections, jBtn:GetPropertyChangedSignal("AbsoluteSize"):Connect(syncLayout))
+		end
 
 		if jBtn and jBtn.AbsoluteSize.X >= 40 then
 			D = math.clamp(math.round(jBtn.AbsoluteSize.X), 64, 150)
@@ -4572,17 +3734,21 @@ do
 	end
 
 	syncLayout()
-	if jumpBtn then
-		table.insert(connections, jumpBtn:GetPropertyChangedSignal("AbsolutePosition"):Connect(syncLayout))
-		table.insert(connections, jumpBtn:GetPropertyChangedSignal("AbsoluteSize"):Connect(syncLayout))
+	if playerGui then
+		table.insert(connections, playerGui.ChildAdded:Connect(function(c)
+			if c.Name == "TouchGui" then
+				task.wait(0.1)
+				if scriptActive then syncLayout() end
+			end
+		end))
 	end
 	table.insert(connections, camera:GetPropertyChangedSignal("ViewportSize"):Connect(syncLayout))
 
 	task.spawn(function()
 		task.wait(0.2)
-		syncLayout()
+		if scriptActive then syncLayout() end
 		task.wait(0.5)
-		syncLayout()
+		if scriptActive then syncLayout() end
 	end)
 
 	local attachedParent = nil
@@ -4687,7 +3853,7 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 				shootMurderer(false)
 			end
 			task.wait(0.08)
-			if not shootBtn.activeInput then
+			if scriptActive and not shootBtn.activeInput then
 				applyState(shootBtn, false, false)
 			end
 		end)
@@ -4697,30 +3863,21 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 	elseif input.KeyCode == CONFIG.WallbangToggleKey then
 		CONFIG.Wallbang = not CONFIG.Wallbang
 		notify("Wallbang", CONFIG.Wallbang and "ON (bullets bypass walls)" or "OFF (clear LOS only)")
-	elseif input.KeyCode == CONFIG.KnifeWallbangToggleKey then
-		CONFIG.KnifeWallbang = not CONFIG.KnifeWallbang
-		notify("Knife Wallbang", CONFIG.KnifeWallbang and "ON (knives pierce walls)" or "OFF")
 	elseif input.KeyCode == CONFIG.PredictionCycleKey then
 		Pred.cycleMode()
 	elseif input.KeyCode == CONFIG.UnmissableSyncKey then
 		CONFIG.UnmissableSync = not CONFIG.UnmissableSync
 		notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
-	elseif input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		if localHasKnife() and camera then
-			knifeWallbangState.lastThrowClock = os.clock()
-			knifeWallbangState.lastThrowDir = camera.CFrame.LookVector
-		end
 	end
 end))
 
--- Main Heartbeat loop: Prediction + Knife Dodge/Wallbang + Loading Bar + ESP + AutoShoot
+-- Main Heartbeat loop: Prediction + Loading Bar + ESP + AutoShoot
 local lastEspSync = 0
 local wasOnCooldown = false
 local lastGrabVisualState = false
 
 table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	Pred.update(dt)
-	updateKnifeLines(dt)
 
 	if gunGrabActive ~= lastGrabVisualState then
 		lastGrabVisualState = gunGrabActive
@@ -4752,10 +3909,12 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		syncRoles()
 	end
 
-	local canAutoFire = tracker.hasLOS
+	local hasTarget = tracker.player ~= nil and tracker.char ~= nil and tracker.hrp ~= nil
+	local canAutoFire = hasTarget and not tracker.innocentBlocked and (
+		tracker.hasLOS
 		or (CONFIG.Wallbang and CONFIG.WallbangAutoShoot and tracker.wallbangReady and (now - lastFailedAutoPeek) > 0.25)
-		or (CONFIG.UnmissableSync and CONFIG.WallbangAutoShoot and not tracker.innocentBlocked and (now - lastFailedAutoPeek) > 0.25)
-	if CONFIG.AutoShoot and not isShooting and canAutoFire and not tracker.innocentBlocked and remaining <= 0 and tracker.predConfidence >= CONFIG.AutoShootMinConfidence then
+	)
+	if CONFIG.AutoShoot and not isShooting and canAutoFire and remaining <= 0 and tracker.predConfidence >= CONFIG.AutoShootMinConfidence then
 		local ls = ensureLocalState()
 		if ls.char and ls.char:FindFirstChild("Gun") then
 			task.spawn(shootMurderer, true)
@@ -4766,6 +3925,8 @@ end))
 screenGui.Destroying:Connect(function()
 	scriptActive = false
 	gunGrabActive = false
+	clearConnList(localCharConns)
+	clearConnList(localBpConns)
 	for _, conn in ipairs(connections) do
 		conn:Disconnect()
 	end
@@ -4773,18 +3934,6 @@ screenGui.Destroying:Connect(function()
 		clearPlayerConns(p)
 	end
 	cleanupGunAura()
-	for rootObj, entry in pairs(dodgeState.thrown) do
-		cleanupThrownKnife(entry)
-		dodgeState.thrown[rootObj] = nil
-	end
-	dodgeState.pending = {}
-	for rootObj, entry in pairs(knifeWallbangState.active) do
-		cleanupLocalKnife(entry)
-		knifeWallbangState.active[rootObj] = nil
-	end
-	knifeWallbangState.pending = {}
-	if dodgeState.aimStart then dodgeState.aimStart:Destroy() dodgeState.aimStart = nil end
-	if dodgeState.aimEnd then dodgeState.aimEnd:Destroy() dodgeState.aimEnd = nil end
 	if predVisuals.dot then predVisuals.dot:Destroy() predVisuals.dot = nil end
 	if predVisuals.origin then predVisuals.origin:Destroy() predVisuals.origin = nil end
 	for char in pairs(espCache) do
@@ -4792,4 +3941,4 @@ screenGui.Destroying:Connect(function()
 	end
 end)
 
-notify("Arethusa", "Loaded: Unmissable Collinear Sync (U) + 8-Model Prediction (P) + Wallbang (V/B).")
+notify("Arethusa", "Loaded: Unmissable Collinear Sync (U) + 8-Model Prediction (P) + Wallbang (V).")
