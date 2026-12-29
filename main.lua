@@ -135,6 +135,7 @@ for _, name in ipairs({
 	"GunAuraLayingCylinder",
 	"ArethusaPredDot",
 	"ArethusaPredOrigin",
+	"ArethusaPredDrop",
 	"ArethusaKnifeAimStart",
 	"ArethusaKnifeAimEnd",
 	"ArethusaTracerAnchor",
@@ -176,6 +177,13 @@ local VEC_DOWN_10 = Vector3.new(0, -10, 0)
 local VEC_DOWN_14 = Vector3.new(0, -14, 0)
 local VEC_DOWN_25 = Vector3.new(0, -25, 0)
 local VEC_DOWN_50 = Vector3.new(0, -50, 0)
+local VEC_DOWN_80 = Vector3.new(0, -80, 0)
+local FLOOR_RING_OFFSETS = {
+	Vector3.new(0.85, 0, 0),
+	Vector3.new(-0.85, 0, 0),
+	Vector3.new(0, 0, 0.85),
+	Vector3.new(0, 0, -0.85),
+}
 local originsScratch = {}
 
 local scriptActive = true
@@ -466,6 +474,9 @@ local tracker = {
 	lastPos = nil,
 	lastSnapshotPos = nil,
 	lastSnapshotTime = 0,
+	prevFreshSnapPos = nil,
+	prevFreshSnapTime = 0,
+	fdVelY = nil,
 	smoothPing = 0.09,
 	pingJitter = 0,
 	standingOffset = 3.0,
@@ -563,8 +574,12 @@ local predVisuals = {
 	dot = nil,
 	hl = nil,
 	bbg = nil,
+	pill = nil,
+	pillStroke = nil,
 	label = nil,
 	beam = nil,
+	drop = nil,
+	dropBeam = nil,
 	lastColor = nil,
 	lastText = "",
 }
@@ -596,6 +611,7 @@ local function refreshWorldFilters()
 	addWorldExcl(activeCylinder)
 	addWorldExcl(predVisuals.dot)
 	addWorldExcl(predVisuals.origin)
+	addWorldExcl(predVisuals.drop)
 	addWorldExcl(shotAdornmentAnchor)
 
 	for _, p in ipairs(Players:GetPlayers()) do
@@ -697,12 +713,16 @@ end
 
 function Pred.ensureVisuals()
 	if not CONFIG.ShowPredictionDot then return end
-	if predVisuals.dot and predVisuals.dot.Parent and predVisuals.origin and predVisuals.origin.Parent then
+	if predVisuals.dot and predVisuals.dot.Parent
+		and predVisuals.origin and predVisuals.origin.Parent
+		and predVisuals.drop and predVisuals.drop.Parent
+	then
 		return
 	end
 
 	if predVisuals.dot then predVisuals.dot:Destroy() end
 	if predVisuals.origin then predVisuals.origin:Destroy() end
+	if predVisuals.drop then predVisuals.drop:Destroy() end
 
 	local predOrigin, att0 = makeBeamAnchor("ArethusaPredOrigin", "PredAtt0")
 
@@ -712,7 +732,7 @@ function Pred.ensureVisuals()
 	predDot.Material = Enum.Material.Neon
 	predDot.Color = CONFIG.PredReadyColor
 	predDot.Transparency = 1
-	predDot.Size = Vector3.new(0.8, 0.8, 0.8)
+	predDot.Size = Vector3.new(0.76, 0.76, 0.76)
 	predDot.Anchored = true
 	predDot.CanCollide = false
 	predDot.CanTouch = false
@@ -723,6 +743,24 @@ function Pred.ensureVisuals()
 	local att1 = Instance.new("Attachment")
 	att1.Name = "PredAtt1"
 	att1.Parent = predDot
+
+	local predDrop = Instance.new("Part")
+	predDrop.Name = "ArethusaPredDrop"
+	predDrop.Shape = Enum.PartType.Cylinder
+	predDrop.Material = Enum.Material.Neon
+	predDrop.Color = CONFIG.PredReadyColor
+	predDrop.Transparency = 1
+	predDrop.Size = Vector3.new(0.08, 2.2, 2.2)
+	predDrop.Anchored = true
+	predDrop.CanCollide = false
+	predDrop.CanTouch = false
+	predDrop.CanQuery = false
+	predDrop.CastShadow = false
+	predDrop.Parent = workspace
+
+	local dropAtt = Instance.new("Attachment")
+	dropAtt.Name = "PredDropAtt"
+	dropAtt.Parent = predDrop
 
 	local predHL = Instance.new("Highlight")
 	predHL.Name = "ArethusaPredHL"
@@ -739,21 +777,49 @@ function Pred.ensureVisuals()
 	predBbg.Name = "ArethusaPredTag"
 	predBbg.Adornee = predDot
 	predBbg.AlwaysOnTop = true
-	predBbg.Size = UDim2.fromOffset(310, 22)
-	predBbg.StudsOffsetWorldSpace = Vector3.new(0, 1.1, 0)
+	predBbg.Size = UDim2.fromOffset(330, 24)
+	predBbg.StudsOffsetWorldSpace = Vector3.new(0, 1.15, 0)
 	predBbg.Enabled = false
 	predBbg.Parent = predDot
 
+	local predPill = Instance.new("Frame")
+	predPill.Name = "Pill"
+	predPill.AnchorPoint = Vector2.new(0.5, 0.5)
+	predPill.Position = UDim2.fromScale(0.5, 0.5)
+	predPill.Size = UDim2.fromOffset(0, 20)
+	predPill.AutomaticSize = Enum.AutomaticSize.X
+	predPill.BackgroundColor3 = Color3.fromRGB(10, 14, 20)
+	predPill.BackgroundTransparency = 0.28
+	predPill.BorderSizePixel = 0
+	predPill.Parent = predBbg
+
+	local pillCorner = Instance.new("UICorner")
+	pillCorner.CornerRadius = UDim.new(1, 0)
+	pillCorner.Parent = predPill
+
+	local pillStroke = Instance.new("UIStroke")
+	pillStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	pillStroke.Thickness = 1.2
+	pillStroke.Color = CONFIG.PredReadyColor
+	pillStroke.Transparency = 0.35
+	pillStroke.Parent = predPill
+
+	local pillPad = Instance.new("UIPadding")
+	pillPad.PaddingLeft = UDim.new(0, 8)
+	pillPad.PaddingRight = UDim.new(0, 8)
+	pillPad.Parent = predPill
+
 	local predLabel = Instance.new("TextLabel")
-	predLabel.Size = UDim2.fromScale(1, 1)
+	predLabel.Size = UDim2.fromOffset(0, 20)
+	predLabel.AutomaticSize = Enum.AutomaticSize.X
 	predLabel.BackgroundTransparency = 1
 	predLabel.Font = Enum.Font.GothamBold
-	predLabel.TextSize = 13
+	predLabel.TextSize = 12
 	predLabel.TextColor3 = CONFIG.PredReadyColor
 	predLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
-	predLabel.TextStrokeTransparency = 0.15
+	predLabel.TextStrokeTransparency = 0.2
 	predLabel.Text = ""
-	predLabel.Parent = predBbg
+	predLabel.Parent = predPill
 
 	local predBeam = Instance.new("Beam")
 	predBeam.Name = "ArethusaPredBeam"
@@ -768,12 +834,29 @@ function Pred.ensureVisuals()
 	predBeam.Enabled = false
 	predBeam.Parent = predDot
 
+	local dropBeam = Instance.new("Beam")
+	dropBeam.Name = "ArethusaPredDropBeam"
+	dropBeam.Attachment0 = att1
+	dropBeam.Attachment1 = dropAtt
+	dropBeam.FaceCamera = true
+	dropBeam.LightEmission = 1
+	dropBeam.Width0 = 0.06
+	dropBeam.Width1 = 0.06
+	dropBeam.Transparency = NumberSequence.new(0.45)
+	dropBeam.Color = ColorSequence.new(CONFIG.PredReadyColor)
+	dropBeam.Enabled = false
+	dropBeam.Parent = predDot
+
 	predVisuals.origin = predOrigin
 	predVisuals.dot = predDot
 	predVisuals.hl = predHL
 	predVisuals.bbg = predBbg
+	predVisuals.pill = predPill
+	predVisuals.pillStroke = pillStroke
 	predVisuals.label = predLabel
 	predVisuals.beam = predBeam
+	predVisuals.drop = predDrop
+	predVisuals.dropBeam = dropBeam
 	predVisuals.lastColor = nil
 	predVisuals.lastText = ""
 	filterDirty = true
@@ -784,6 +867,8 @@ function Pred.hideVisuals()
 	if predVisuals.hl and predVisuals.hl.Enabled then predVisuals.hl.Enabled = false end
 	if predVisuals.bbg and predVisuals.bbg.Enabled then predVisuals.bbg.Enabled = false end
 	if predVisuals.beam and predVisuals.beam.Enabled then predVisuals.beam.Enabled = false end
+	if predVisuals.drop and predVisuals.drop.Transparency ~= 1 then predVisuals.drop.Transparency = 1 end
+	if predVisuals.dropBeam and predVisuals.dropBeam.Enabled then predVisuals.dropBeam.Enabled = false end
 end
 
 function Pred.samplePing()
@@ -925,6 +1010,9 @@ function Pred.resetTracker(p, char, hrp, hum, pos)
 	tracker.lastPos = pos
 	tracker.lastSnapshotPos = pos
 	tracker.lastSnapshotTime = now
+	tracker.prevFreshSnapPos = pos
+	tracker.prevFreshSnapTime = now
+	tracker.fdVelY = nil
 	tracker.standingOffset = standOff
 	tracker.walkCap = hum and math.clamp(hum.WalkSpeed + 1.5, 16, CONFIG.PredMaxSpeed) or 18.5
 	tracker.isAirborne = false
@@ -1003,7 +1091,8 @@ function Pred.stepHorizontalWithWallSlide(startPos, dispXZ, mParams, subSteps)
 
 	local steps = subSteps or 2
 	local stepVec = dispXZ / steps
-	local curPos = Vector3.new(startPos.X, startPos.Y, startPos.Z)
+	local airLift = (tracker.isAirborne and tracker.kalman.velY > 2.0) and math.clamp(tracker.kalman.velY * 0.045, 0, 1.8) or 0
+	local curPos = Vector3.new(startPos.X, startPos.Y + airLift, startPos.Z)
 
 	for _ = 1, steps do
 		local remLen = math.sqrt(stepVec.X * stepVec.X + stepVec.Z * stepVec.Z)
@@ -1070,6 +1159,7 @@ end
 function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 	local g = workspace.Gravity
 	local stand = tracker.standingOffset
+	local headClear = math.max(2.0, stand * 0.78)
 
 	if tracker.isClimbingOrSwim then
 		return Vector3.new(destXZ.X, startPos.Y + velY * t, destXZ.Z)
@@ -1087,14 +1177,21 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 		local effVelY = math.clamp(velY, -160, maxUpVel)
 		local y = startPos.Y + effVelY * t - 0.5 * g * t * t
 
-		local ceilCapY = math.max(startPos.Y, y) + 1.1
+		local ceilCapY = math.max(startPos.Y, y) + headClear
 		if effVelY > 1.5 then
 			local riseTime = math.min(t, effVelY / g)
 			local riseDelta = effVelY * riseTime - 0.5 * g * riseTime * riseTime
-			local ceilHit = workspace:Raycast(startPos, Vector3.new(0, riseDelta + 2.6, 0), mParams)
+			local rayLen = riseDelta + headClear + 0.3
+			local ceilHit = workspace:Raycast(startPos, Vector3.new(0, rayLen, 0), mParams)
+			local destCeilOrigin = Vector3.new(destXZ.X, startPos.Y + 0.45, destXZ.Z)
+			local destCeilHit = workspace:Raycast(destCeilOrigin, Vector3.new(0, math.max(1.2, rayLen - 0.45), 0), mParams)
+			if destCeilHit and (not ceilHit or destCeilHit.Position.Y < ceilHit.Position.Y) then
+				ceilHit = destCeilHit
+			end
+
 			if ceilHit then
-				local maxY = math.max(startPos.Y - 0.5, ceilHit.Position.Y - 2.35)
-				ceilCapY = math.min(ceilCapY, ceilHit.Position.Y - 0.35)
+				local maxY = math.max(startPos.Y, ceilHit.Position.Y - headClear)
+				ceilCapY = math.min(ceilCapY, ceilHit.Position.Y - 0.25)
 				if y > maxY then
 					y = maxY
 				end
@@ -1107,24 +1204,32 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 				end
 			end
 		else
-			local overheadHit = workspace:Raycast(startPos, Vector3.new(0, 4.0, 0), mParams)
+			local overheadHit = workspace:Raycast(startPos, Vector3.new(0, headClear + 1.4, 0), mParams)
 			if overheadHit then
-				ceilCapY = math.min(ceilCapY, overheadHit.Position.Y - 0.35)
+				ceilCapY = math.min(ceilCapY, overheadHit.Position.Y - 0.25)
+			end
+			local destOverHit = workspace:Raycast(Vector3.new(destXZ.X, startPos.Y + 0.4, destXZ.Z), Vector3.new(0, headClear + 1.0, 0), mParams)
+			if destOverHit then
+				ceilCapY = math.min(ceilCapY, destOverHit.Position.Y - 0.25)
 			end
 		end
 
-		local probeY = math.min(math.max(startPos.Y, y) + 0.65, ceilCapY)
-		local probeOrigin = Vector3.new(destXZ.X, probeY, destXZ.Z)
-		local floorHit = workspace:Raycast(probeOrigin, VEC_DOWN_50, mParams)
+		local probeStartY = (effVelY <= 0) and math.min(startPos.Y + 0.45, ceilCapY) or math.min(math.max(startPos.Y, y) + 0.45, ceilCapY)
+		local floorHit = workspace:Raycast(Vector3.new(destXZ.X, probeStartY, destXZ.Z), VEC_DOWN_80, mParams)
 		if not floorHit then
-			floorHit = workspace:Raycast(Vector3.new(startPos.X, math.min(startPos.Y + 0.65, ceilCapY), startPos.Z), VEC_DOWN_50, mParams)
+			floorHit = workspace:Raycast(Vector3.new(startPos.X, math.min(startPos.Y + 0.45, ceilCapY), startPos.Z), VEC_DOWN_80, mParams)
 		end
+
 		if floorHit then
 			local groundY = floorHit.Position.Y + stand
 			local dh = startPos.Y - groundY
-			if dh >= -0.05 then
-				if dh <= 0.05 and effVelY <= 0 then
-					y = groundY
+			if dh >= -0.55 then
+				if dh <= 0.08 and effVelY <= 0 then
+					y = math.max(y, groundY)
+				elseif dh < 0 then
+					if y < groundY then
+						y = groundY
+					end
 				else
 					local tLand = (effVelY + math.sqrt(math.max(0, effVelY * effVelY + 2 * g * dh))) / g
 					if t >= tLand or y < groundY then
@@ -1165,7 +1270,6 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 	end
 	local midHit = workspace:Raycast(Vector3.new(0.5 * (startPos.X + destXZ.X), startPos.Y + topOffset, 0.5 * (startPos.Z + destXZ.Z)), VEC_DOWN_10, mParams)
 	local destHit = workspace:Raycast(Vector3.new(destXZ.X, startPos.Y + topOffset, destXZ.Z), VEC_DOWN_14, mParams)
-	local minDropY = startPos.Y + math.min(0, velY) * t - 0.5 * g * t * t
 
 	if destHit then
 		local targetGroundY = destHit.Position.Y + stand
@@ -1177,11 +1281,17 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 				return Vector3.new(destXZ.X, startPos.Y + math.min(diff, maxClimb), destXZ.Z)
 			end
 			return Vector3.new(destXZ.X, startPos.Y, destXZ.Z)
-		elseif diff <= 0 then
+		elseif diff > 3.1 then
+			return Vector3.new(destXZ.X, startPos.Y, destXZ.Z)
+		else
+			local dropT = (math.abs(diff) > 2.0 and midHit) and (t * 0.55) or t
+			local minDropY = startPos.Y + math.min(0, velY) * dropT - 0.5 * g * dropT * dropT
 			return Vector3.new(destXZ.X, math.max(targetGroundY, minDropY), destXZ.Z)
 		end
 	end
 
+	local dropT = midHit and (t * 0.5) or t
+	local minDropY = startPos.Y + math.min(0, velY) * dropT - 0.5 * g * dropT * dropT
 	return Vector3.new(destXZ.X, minDropY, destXZ.Z)
 end
 
@@ -1259,6 +1369,7 @@ end
 
 function Pred.updateKalman(pos, rawVelXZ, rawVelY, dt, isPacketStall, murdHum)
 	local k = tracker.kalman
+	local g = workspace.Gravity
 	local tau = 0.15
 	local sigmaA2 = 85.0
 	local phi = math.exp(-dt / tau)
@@ -1308,7 +1419,7 @@ function Pred.updateKalman(pos, rawVelXZ, rawVelY, dt, isPacketStall, murdHum)
 
 	k.posXZ = xp + innov * k0
 	k.velXZ = Pred.clampVecXZ(vp + innov * k1, cap)
-	k.accXZ = Pred.clampVecXZ(ap + innov * k2, 18)
+	k.accXZ = tracker.isAirborne and (k.accXZ * math.exp(-dt * 14)) or Pred.clampVecXZ(ap + innov * k2, 18)
 
 	k.p00 = math.max(1e-6, (1 - k0) * pp00)
 	k.p01 = (1 - k0) * pp01
@@ -1329,17 +1440,33 @@ function Pred.updateKalman(pos, rawVelXZ, rawVelY, dt, isPacketStall, murdHum)
 		k.velXZ = k.velXZ:Lerp(Pred.clampVecXZ(rawVelXZ, cap), 0.45)
 	end
 
+	local clampedRawY = math.clamp(rawVelY, -160, 120)
+	local fdVy = tracker.fdVelY
+	local measVy = clampedRawY
+	if fdVy then
+		if math.abs(clampedRawY) < 1.5 and math.abs(fdVy) > 6.0 then
+			measVy = fdVy
+		elseif math.abs(clampedRawY - fdVy) <= 28 then
+			measVy = clampedRawY * 0.65 + fdVy * 0.35
+		end
+	end
+
 	if tracker.isAirborne then
-		local predVy = k.velY - workspace.Gravity * dt
-		local clampedRawY = math.clamp(rawVelY, -160, 120)
-		if math.abs(clampedRawY - predVy) > 22 then
-			k.velY = clampedRawY
+		local predVy = math.clamp(k.velY - g * dt, -160, 120)
+		if isPacketStall then
+			k.velY = predVy
 		else
-			k.velY = predVy + (clampedRawY - predVy) * 0.65
+			local jumpImpulse = (measVy > 15 and predVy < 8)
+			if jumpImpulse or math.abs(measVy - predVy) > 20 then
+				k.velY = measVy
+			else
+				local vyAlpha = 1 - math.exp(-dt * 26)
+				k.velY = predVy + (measVy - predVy) * vyAlpha
+			end
 		end
 	else
 		local yAlpha = 1 - math.exp(-dt * 24)
-		k.velY = k.velY + (rawVelY - k.velY) * yAlpha
+		k.velY = k.velY + (measVy - k.velY) * yAlpha
 	end
 end
 
@@ -1348,12 +1475,13 @@ function Pred.forecastKalmanXZ(pos, t)
 		return Vector3.new(pos.X, 0, pos.Z)
 	end
 	local k = tracker.kalman
-	local dispXZ = k.velXZ * t + k.accXZ * (0.12 * t * t)
+	local accMul = tracker.isAirborne and 0.0 or 0.12
+	local dispXZ = k.velXZ * t + k.accXZ * (accMul * t * t)
 	local clampedDisp = Pred.clampVecXZ(dispXZ, tracker.walkCap * t)
 	return Vector3.new(pos.X + clampedDisp.X, 0, pos.Z + clampedDisp.Z)
 end
 
-function Pred.updateParabolic(murdHum, rawVel)
+function Pred.updateParabolic(murdHum, rawVel, dt, isPacketStall)
 	local pState = tracker.parabolic
 	local cap = tracker.walkCap
 	local rawXZ = Vector3.new(rawVel.X, 0, rawVel.Z)
@@ -1381,7 +1509,20 @@ function Pred.updateParabolic(murdHum, rawVel)
 	end
 
 	pState.velXZ = Pred.clampVecXZ(fusedXZ, cap)
-	pState.velY = math.clamp(rawVel.Y, -160, 120)
+	if tracker.isAirborne then
+		if isPacketStall then
+			pState.velY = math.clamp(pState.velY - workspace.Gravity * dt, -160, 120)
+		else
+			local clampedRawY = math.clamp(rawVel.Y, -160, 120)
+			if tracker.fdVelY and math.abs(clampedRawY) < 1.5 and math.abs(tracker.fdVelY) > 6.0 then
+				pState.velY = tracker.fdVelY
+			else
+				pState.velY = clampedRawY
+			end
+		end
+	else
+		pState.velY = math.clamp(rawVel.Y, -160, 120)
+	end
 end
 
 function Pred.forecastParabolicXZ(pos, t)
@@ -2163,12 +2304,28 @@ function Pred.update(dt)
 
 	local rawVel = murdHRP.AssemblyLinearVelocity
 	local rawVelXZ = Vector3.new(rawVel.X, 0, rawVel.Z)
-	if not tracker.lastSnapshotPos or (pos - tracker.lastSnapshotPos).Magnitude > 1e-4 then
+	local posChanged = (not tracker.lastSnapshotPos) or ((pos - tracker.lastSnapshotPos).Magnitude > 1e-4)
+	if posChanged then
+		if tracker.prevFreshSnapPos and tracker.prevFreshSnapTime > 0 then
+			local snapDt = now - tracker.prevFreshSnapTime
+			if snapDt >= 0.008 and snapDt <= 0.25 then
+				local rawFdY = (pos.Y - tracker.prevFreshSnapPos.Y) / snapDt
+				if tracker.isAirborne then
+					tracker.fdVelY = math.clamp(rawFdY - 0.5 * workspace.Gravity * snapDt, -160, 120)
+				else
+					tracker.fdVelY = math.clamp(rawFdY, -160, 120)
+				end
+			end
+		end
+		tracker.prevFreshSnapPos = pos
+		tracker.prevFreshSnapTime = now
 		tracker.lastSnapshotPos = pos
 		tracker.lastSnapshotTime = now
 	end
+
 	local stallAge = now - tracker.lastSnapshotTime
-	local isPacketStall = (stallAge > 0.022 and stallAge < 0.12 and rawVelXZ.Magnitude > 2.5)
+	local isPacketStall = (not posChanged) and (stallAge > 0.018 and stallAge < 0.16)
+		and (rawVelXZ.Magnitude > 2.5 or tracker.isAirborne or math.abs(tracker.kalman.velY) > 4.0)
 
 	local measuredSpd = rawVelXZ.Magnitude
 	local humWalk = math.clamp(murdHum.WalkSpeed + 1.5, 16, CONFIG.PredMaxSpeed)
@@ -2180,17 +2337,40 @@ function Pred.update(dt)
 	local isSeated = (humState == Enum.HumanoidStateType.Seated) or murdHum.Sit
 	local isClimbingOrSwim = humState == Enum.HumanoidStateType.Climbing or humState == Enum.HumanoidStateType.Swimming
 	local exactStand = Pred.getExactStandingOffset(murdHRP, murdHum)
+
+	if not floorProbe
+		and humState ~= Enum.HumanoidStateType.Freefall
+		and humState ~= Enum.HumanoidStateType.Jumping
+		and murdHum.FloorMaterial ~= Enum.Material.Air
+		and math.abs(rawVel.Y) < 3.0
+	then
+		for _, off in ipairs(FLOOR_RING_OFFSETS) do
+			local subProbe = workspace:Raycast(pos + off, VEC_DOWN_14, mParams)
+			if subProbe then
+				floorProbe = subProbe
+				break
+			end
+		end
+	end
+
 	local distAboveFloor = floorProbe and (pos.Y - floorProbe.Position.Y) or math.huge
+	local risingJump = rawVel.Y > 8.5 or (tracker.fdVelY ~= nil and tracker.fdVelY > 10.0)
+	local stairWalk = (humState == Enum.HumanoidStateType.Running or humState == Enum.HumanoidStateType.Landed)
+		and murdHum.FloorMaterial ~= Enum.Material.Air
+		and floorProbe ~= nil
+		and distAboveFloor <= (tracker.standingOffset + 1.25)
+		and rawVel.Y <= 2.5 and rawVel.Y >= -16.0
 
 	local isAirborne = false
-	if not isClimbingOrSwim and not isSeated then
+	if not isClimbingOrSwim and not isSeated and not stairWalk then
 		if humState == Enum.HumanoidStateType.Freefall
 			or humState == Enum.HumanoidStateType.Jumping
+			or risingJump
 			or not floorProbe
 			or distAboveFloor > (tracker.standingOffset + 0.72)
 		then
 			isAirborne = true
-		elseif murdHum.FloorMaterial == Enum.Material.Air and math.abs(rawVel.Y) > 6.5 and distAboveFloor > (tracker.standingOffset + 0.30) then
+		elseif murdHum.FloorMaterial == Enum.Material.Air and math.abs(rawVel.Y) > 6.5 and distAboveFloor > (tracker.standingOffset + 0.28) then
 			isAirborne = true
 		end
 	end
@@ -2204,15 +2384,18 @@ function Pred.update(dt)
 		and (pos - tracker.lastPos).Magnitude < 0.08
 	)
 
-	if not isAirborne and floorProbe and math.abs(rawVel.Y) < 2.0 then
+	if not isAirborne and floorProbe and murdHum.FloorMaterial ~= Enum.Material.Air
+		and (humState == Enum.HumanoidStateType.Running or humState == Enum.HumanoidStateType.Landed)
+		and math.abs(rawVel.Y) < 1.5
+	then
 		local measuredOffset = pos.Y - floorProbe.Position.Y
-		if measuredOffset > 1.5 and measuredOffset < 5.5 then
-			tracker.standingOffset = tracker.standingOffset * 0.75 + measuredOffset * 0.25
+		if math.abs(measuredOffset - exactStand) <= 0.65 and measuredOffset > 1.5 and measuredOffset < 5.5 then
+			tracker.standingOffset = tracker.standingOffset * 0.8 + measuredOffset * 0.2
 		else
-			tracker.standingOffset = tracker.standingOffset * 0.8 + exactStand * 0.2
+			tracker.standingOffset = tracker.standingOffset * 0.85 + exactStand * 0.15
 		end
 	elseif isAirborne then
-		tracker.standingOffset = tracker.standingOffset * 0.9 + exactStand * 0.1
+		tracker.standingOffset = tracker.standingOffset * 0.92 + exactStand * 0.08
 	end
 
 	if (tracker.frameCount % 4) == 1 then
@@ -2237,7 +2420,7 @@ function Pred.update(dt)
 	local shooterPos = peekShooterPosOverride or (myHRP and myHRP.Position or nil)
 
 	Pred.updateKalman(pos, rawVelXZ, rawVel.Y, safeDt, isPacketStall, murdHum)
-	Pred.updateParabolic(murdHum, rawVel)
+	Pred.updateParabolic(murdHum, rawVel, safeDt, isPacketStall)
 	Pred.updateStrafe(now, pos)
 	Pred.updatePursuit(murd, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
 	Pred.updateAngular(pos, tracker.parabolic.velXZ, shooterPos, safeDt)
@@ -2279,7 +2462,27 @@ function Pred.update(dt)
 				predVisuals.dot.Color = col
 				predVisuals.hl.FillColor = col
 				predVisuals.label.TextColor3 = col
+				if predVisuals.pillStroke then predVisuals.pillStroke.Color = col end
 				predVisuals.beam.Color = ColorSequence.new(col)
+				if predVisuals.drop then predVisuals.drop.Color = col end
+				if predVisuals.dropBeam then predVisuals.dropBeam.Color = ColorSequence.new(col) end
+			end
+
+			if predVisuals.drop and predVisuals.dropBeam then
+				if tracker.isAirborne then
+					local groundRay = workspace:Raycast(tracker.aimPos, VEC_DOWN_50, mParams)
+					if groundRay then
+						predVisuals.drop.CFrame = CFrame.new(groundRay.Position + Vector3.new(0, 0.06, 0)) * CFrame.Angles(0, 0, math.rad(90))
+						predVisuals.drop.Transparency = 0.35
+						predVisuals.dropBeam.Enabled = true
+					else
+						predVisuals.drop.Transparency = 1
+						predVisuals.dropBeam.Enabled = false
+					end
+				else
+					if predVisuals.drop.Transparency ~= 1 then predVisuals.drop.Transparency = 1 end
+					if predVisuals.dropBeam.Enabled then predVisuals.dropBeam.Enabled = false end
+				end
 			end
 
 			local modeTag = (tracker.activeMode == "IMM") and ("IMM:" .. tracker.imm.dominant) or tracker.activeMode
@@ -3933,8 +4136,8 @@ end
 -- ============================================================================
 -- 8. ON-SCREEN BUTTONS (CROSSHAIR SHOOT + REVOLVER GUN-GRAB + STATUS STRIP)
 -- ============================================================================
-local screenGui, shootBtn, revolverBtn, cooldownBarBg, cooldownBarFill
-local setCrosshairTransparency, setRevolverVisual, applyState, refreshStatusPills
+local screenGui, shootBtn, revolverBtn, cooldownBarBg, cooldownBarFill, cooldownLabel
+local setCrosshairTransparency, setCrosshairStateColor, setRevolverVisual, setGunDropBadge, applyState, refreshStatusPills
 
 do
 	local D = CONFIG.DefaultSize
@@ -4092,6 +4295,7 @@ do
 	shootBtn = createCircleButtonShell("ButtonRoot")
 	revolverBtn = createCircleButtonShell("RevolverButtonRoot")
 
+	-- Upgraded Crosshair Icon (ring + cardinal blades + 45° tactical ticks + center dot + LOS state tint)
 	local crosshairRoot = Instance.new("Frame")
 	crosshairRoot.Name = "CrosshairIcon"
 	crosshairRoot.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -4118,11 +4322,12 @@ do
 	crossRingStroke.Transparency = CONFIG.CrosshairTransparency
 	crossRingStroke.Parent = crossRing
 
-	local function makeCrossBar(name, anchor, pos, radius)
+	local function makeCrossBar(name, anchor, pos, radius, rot)
 		local bar = Instance.new("Frame")
 		bar.Name = name
 		bar.AnchorPoint = anchor
 		bar.Position = pos
+		bar.Rotation = rot or 0
 		bar.BackgroundColor3 = CONFIG.CrosshairColor
 		bar.BackgroundTransparency = CONFIG.CrosshairTransparency
 		bar.BorderSizePixel = 0
@@ -4139,10 +4344,16 @@ do
 	local crossBottom = makeCrossBar("Bottom", Vector2.new(0.5, 1), UDim2.fromScale(0.5, 1), 0.5)
 	local crossLeft = makeCrossBar("Left", Vector2.new(0, 0.5), UDim2.fromScale(0, 0.5), 0.5)
 	local crossRight = makeCrossBar("Right", Vector2.new(1, 0.5), UDim2.fromScale(1, 0.5), 0.5)
+	local crossDiagTL = makeCrossBar("DiagTL", Vector2.new(0.5, 0.5), UDim2.fromScale(0.20, 0.20), 0.5, 45)
+	local crossDiagTR = makeCrossBar("DiagTR", Vector2.new(0.5, 0.5), UDim2.fromScale(0.80, 0.20), 0.5, -45)
+	local crossDiagBL = makeCrossBar("DiagBL", Vector2.new(0.5, 0.5), UDim2.fromScale(0.20, 0.80), 0.5, -45)
+	local crossDiagBR = makeCrossBar("DiagBR", Vector2.new(0.5, 0.5), UDim2.fromScale(0.80, 0.80), 0.5, 45)
 	local crossDot = makeCrossBar("CenterDot", Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), 1)
 
-	local crossFillParts = { crossTop, crossBottom, crossLeft, crossRight, crossDot }
+	local crossFillParts = { crossTop, crossBottom, crossLeft, crossRight, crossDiagTL, crossDiagTR, crossDiagBL, crossDiagBR, crossDot }
+	local crossDiagParts = { crossDiagTL, crossDiagTR, crossDiagBL, crossDiagBR }
 	local lastCrossTrans = CONFIG.CrosshairTransparency
+	local lastCrossStateColor = CONFIG.CrosshairColor
 
 	setCrosshairTransparency = function(t)
 		if lastCrossTrans == t then return end
@@ -4153,6 +4364,17 @@ do
 		end
 	end
 
+	setCrosshairStateColor = function(col)
+		if lastCrossStateColor == col then return end
+		lastCrossStateColor = col
+		crossRingStroke.Color = col
+		crossDot.BackgroundColor3 = col
+		for _, tick in ipairs(crossDiagParts) do
+			tick.BackgroundColor3 = col
+		end
+	end
+
+	-- Upgraded Revolver Icon (seamless frame + top rib + cylinder flutes + curved grip + dropped-gun badge)
 	local revolverRoot = Instance.new("Frame")
 	revolverRoot.Name = "RevolverIcon"
 	revolverRoot.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -4162,7 +4384,8 @@ do
 	revolverRoot.Parent = revolverBtn.innerCircle
 
 	local revolverFillParts = {}
-	local function makeRevPart(name, pos, size, radiusScale, rot)
+	local revolverFluteParts = {}
+	local function makeRevPart(name, pos, size, radiusScale, rot, zIdx)
 		local part = Instance.new("Frame")
 		part.Name = name
 		part.Position = pos
@@ -4171,7 +4394,7 @@ do
 		part.BackgroundColor3 = CONFIG.CrosshairColor
 		part.BackgroundTransparency = CONFIG.CrosshairTransparency
 		part.BorderSizePixel = 0
-		part.ZIndex = 4
+		part.ZIndex = zIdx or 4
 		part.Parent = revolverRoot
 
 		local c = Instance.new("UICorner")
@@ -4182,23 +4405,47 @@ do
 		return part
 	end
 
-	makeRevPart("FrontSight", UDim2.fromScale(0.83, 0.20), UDim2.fromScale(0.055, 0.06), 0.20)
-	makeRevPart("Barrel", UDim2.fromScale(0.46, 0.27), UDim2.fromScale(0.43, 0.11), 0.18)
-	makeRevPart("UnderLug", UDim2.fromScale(0.46, 0.39), UDim2.fromScale(0.31, 0.055), 0.35)
-	makeRevPart("CylinderTop", UDim2.fromScale(0.26, 0.25), UDim2.fromScale(0.19, 0.055), 0.45)
-	makeRevPart("CylinderMid", UDim2.fromScale(0.26, 0.318), UDim2.fromScale(0.19, 0.068), 0.30)
-	makeRevPart("CylinderBot", UDim2.fromScale(0.26, 0.398), UDim2.fromScale(0.19, 0.055), 0.45)
-	makeRevPart("FrameBase", UDim2.fromScale(0.26, 0.465), UDim2.fromScale(0.19, 0.075), 0.22)
-	makeRevPart("FrameBack", UDim2.fromScale(0.16, 0.27), UDim2.fromScale(0.09, 0.18), 0.25)
-	makeRevPart("HammerSpur", UDim2.fromScale(0.10, 0.195), UDim2.fromScale(0.06, 0.055), 0.35, -25)
-	makeRevPart("GripUpper", UDim2.fromScale(0.13, 0.47), UDim2.fromScale(0.105, 0.15), 0.22, 22)
-	makeRevPart("GripLower", UDim2.fromScale(0.075, 0.64), UDim2.fromScale(0.125, 0.155), 0.24, 24)
-	makeRevPart("Trigger", UDim2.fromScale(0.368, 0.585), UDim2.fromScale(0.024, 0.065), 0.50, 18)
+	local function makeRevFlute(name, pos, size)
+		local part = Instance.new("Frame")
+		part.Name = name
+		part.Position = pos
+		part.Size = size
+		part.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+		part.BackgroundTransparency = 0.42
+		part.BorderSizePixel = 0
+		part.ZIndex = 5
+		part.Parent = revolverRoot
+
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(1, 0)
+		c.Parent = part
+
+		table.insert(revolverFluteParts, part)
+		return part
+	end
+
+	makeRevPart("FrontSight", UDim2.fromScale(0.835, 0.195), UDim2.fromScale(0.055, 0.075), 0.20, -12)
+	makeRevPart("TopRib", UDim2.fromScale(0.455, 0.245), UDim2.fromScale(0.440, 0.035), 0.30)
+	makeRevPart("Barrel", UDim2.fromScale(0.455, 0.270), UDim2.fromScale(0.445, 0.105), 0.16)
+	makeRevPart("UnderLug", UDim2.fromScale(0.455, 0.370), UDim2.fromScale(0.330, 0.058), 0.30)
+	makeRevPart("EjectorTip", UDim2.fromScale(0.780, 0.382), UDim2.fromScale(0.045, 0.032), 0.45)
+	makeRevPart("TopStrap", UDim2.fromScale(0.220, 0.248), UDim2.fromScale(0.245, 0.042), 0.25)
+	makeRevPart("Cylinder", UDim2.fromScale(0.255, 0.280), UDim2.fromScale(0.205, 0.185), 0.22)
+	makeRevFlute("FluteTop", UDim2.fromScale(0.282, 0.300), UDim2.fromScale(0.150, 0.034))
+	makeRevFlute("FluteMid", UDim2.fromScale(0.282, 0.355), UDim2.fromScale(0.150, 0.036))
+	makeRevFlute("FluteBot", UDim2.fromScale(0.282, 0.412), UDim2.fromScale(0.150, 0.034))
+	makeRevPart("FrameBase", UDim2.fromScale(0.235, 0.455), UDim2.fromScale(0.225, 0.075), 0.22)
+	makeRevPart("FrameBack", UDim2.fromScale(0.165, 0.265), UDim2.fromScale(0.095, 0.220), 0.25)
+	makeRevPart("HammerSpur", UDim2.fromScale(0.105, 0.195), UDim2.fromScale(0.075, 0.055), 0.35, -28)
+	makeRevPart("GripUpper", UDim2.fromScale(0.130, 0.455), UDim2.fromScale(0.115, 0.175), 0.24, 20)
+	makeRevPart("GripLower", UDim2.fromScale(0.078, 0.595), UDim2.fromScale(0.128, 0.185), 0.24, 22)
+	makeRevPart("GripButt", UDim2.fromScale(0.058, 0.745), UDim2.fromScale(0.145, 0.052), 0.35, 22)
+	makeRevPart("Trigger", UDim2.fromScale(0.365, 0.535), UDim2.fromScale(0.026, 0.075), 0.50, 16)
 
 	local triggerGuard = Instance.new("Frame")
 	triggerGuard.Name = "TriggerGuard"
-	triggerGuard.Position = UDim2.fromScale(0.32, 0.565)
-	triggerGuard.Size = UDim2.fromScale(0.115, 0.115)
+	triggerGuard.Position = UDim2.fromScale(0.315, 0.505)
+	triggerGuard.Size = UDim2.fromScale(0.125, 0.125)
 	triggerGuard.BackgroundTransparency = 1
 	triggerGuard.ZIndex = 4
 	triggerGuard.Parent = revolverRoot
@@ -4214,9 +4461,47 @@ do
 	tgStroke.Thickness = 2
 	tgStroke.Parent = triggerGuard
 
+	local gunDropBadge = Instance.new("Frame")
+	gunDropBadge.Name = "GunDropBadge"
+	gunDropBadge.AnchorPoint = Vector2.new(0.5, 0.5)
+	gunDropBadge.Position = UDim2.fromScale(0.84, 0.16)
+	gunDropBadge.Size = UDim2.fromOffset(10, 10)
+	gunDropBadge.BackgroundColor3 = CONFIG.GunGrabActiveColor
+	gunDropBadge.BorderSizePixel = 0
+	gunDropBadge.Visible = false
+	gunDropBadge.ZIndex = 8
+	gunDropBadge.Parent = revolverBtn.root
+
+	local gdbCorner = Instance.new("UICorner")
+	gdbCorner.CornerRadius = UDim.new(1, 0)
+	gdbCorner.Parent = gunDropBadge
+
+	local gdbStroke = Instance.new("UIStroke")
+	gdbStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	gdbStroke.Color = Color3.new(1, 1, 1)
+	gdbStroke.Thickness = 1.5
+	gdbStroke.Parent = gunDropBadge
+
+	local lastBadgeActive = false
+	setGunDropBadge = function(available, grabbing)
+		local show = available and not grabbing
+		if lastBadgeActive ~= show then
+			lastBadgeActive = show
+			gunDropBadge.Visible = show
+		end
+		if show then
+			local pulse = 0.5 + 0.5 * math.sin(os.clock() * 6.0)
+			gunDropBadge.BackgroundTransparency = 0.1 + pulse * 0.25
+		end
+		if not grabbing and not revolverBtn.activeInput then
+			revolverBtn.spacerStroke.Color = available and CONFIG.GunGrabActiveColor or CONFIG.IdleSpacerColor
+			revolverBtn.spacerStroke.Transparency = available and 0.45 or CONFIG.IdleSpacerTransparency
+		end
+	end
+
 	setRevolverVisual = function(active)
 		local col = active and CONFIG.GunGrabActiveColor or CONFIG.CrosshairColor
-		local iconTrans = active and 0.10 or CONFIG.CrosshairTransparency
+		local iconTrans = active and 0.08 or CONFIG.CrosshairTransparency
 		for _, p in ipairs(revolverFillParts) do
 			p.BackgroundColor3 = col
 			p.BackgroundTransparency = iconTrans
@@ -4226,16 +4511,16 @@ do
 
 		if not revolverBtn.activeInput then
 			revolverBtn.spacerStroke.Color = active and CONFIG.GunGrabActiveColor or CONFIG.IdleSpacerColor
-			revolverBtn.spacerStroke.Transparency = active and 0.20 or CONFIG.IdleSpacerTransparency
+			revolverBtn.spacerStroke.Transparency = active and 0.15 or CONFIG.IdleSpacerTransparency
 		end
 	end
 
 	cooldownBarBg = Instance.new("Frame")
 	cooldownBarBg.Name = "CooldownBarBg"
 	cooldownBarBg.AnchorPoint = Vector2.new(0.5, 0.5)
-	cooldownBarBg.Position = UDim2.fromScale(0.5, 0.83)
+	cooldownBarBg.Position = UDim2.fromScale(0.5, 0.84)
 	cooldownBarBg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-	cooldownBarBg.BackgroundTransparency = 0.45
+	cooldownBarBg.BackgroundTransparency = 0.42
 	cooldownBarBg.BorderSizePixel = 0
 	cooldownBarBg.ClipsDescendants = true
 	cooldownBarBg.Visible = false
@@ -4256,8 +4541,8 @@ do
 	cooldownBarFill = Instance.new("Frame")
 	cooldownBarFill.Name = "CooldownBarFill"
 	cooldownBarFill.Size = UDim2.fromScale(0, 1)
-	cooldownBarFill.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-	cooldownBarFill.BackgroundTransparency = 0.18
+	cooldownBarFill.BackgroundColor3 = Color3.fromRGB(255, 195, 70)
+	cooldownBarFill.BackgroundTransparency = 0.12
 	cooldownBarFill.BorderSizePixel = 0
 	cooldownBarFill.ZIndex = 6
 	cooldownBarFill.Parent = cooldownBarBg
@@ -4266,10 +4551,26 @@ do
 	cooldownFillCorner.CornerRadius = UDim.new(1, 0)
 	cooldownFillCorner.Parent = cooldownBarFill
 
+	cooldownLabel = Instance.new("TextLabel")
+	cooldownLabel.Name = "CooldownLabel"
+	cooldownLabel.AnchorPoint = Vector2.new(0.5, 1)
+	cooldownLabel.Position = UDim2.fromScale(0.5, 0.78)
+	cooldownLabel.Size = UDim2.fromOffset(48, 14)
+	cooldownLabel.BackgroundTransparency = 1
+	cooldownLabel.Font = Enum.Font.GothamBold
+	cooldownLabel.TextSize = 11
+	cooldownLabel.TextColor3 = Color3.fromRGB(255, 215, 110)
+	cooldownLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+	cooldownLabel.TextStrokeTransparency = 0.25
+	cooldownLabel.Text = ""
+	cooldownLabel.Visible = false
+	cooldownLabel.ZIndex = 6
+	cooldownLabel.Parent = shootBtn.innerCircle
+
 	local function syncCrosshairAndIcons()
 		local barT = math.max(2, math.round(D * 0.020))
 		local dotD = math.max(3, barT + 1)
-		local crossD = math.max(30, math.round(innerIdleD * 0.50))
+		local crossD = math.max(32, math.round(innerIdleD * 0.52))
 		if (crossD % 2) ~= (barT % 2) then
 			crossD = crossD + 1
 		end
@@ -4277,12 +4578,13 @@ do
 		local gap = math.max(3, barT + 1)
 		local minBarL = math.max(5, math.round(crossD * 0.18))
 		local maxRingOuter = crossD - 2 * (minBarL + gap)
-		local ringOuterD = math.clamp(math.round(crossD * 0.48), dotD + barT * 2 + 6, math.max(dotD + barT * 2 + 6, maxRingOuter))
+		local ringOuterD = math.clamp(math.round(crossD * 0.46), dotD + barT * 2 + 6, math.max(dotD + barT * 2 + 6, maxRingOuter))
 		if (ringOuterD % 2) ~= (crossD % 2) then
 			ringOuterD = ringOuterD - 1
 		end
 		local ringInnerD = math.max(dotD + 4, ringOuterD - 2 * barT)
 		local barL = math.max(4, math.floor((crossD - ringOuterD) * 0.5) - gap)
+		local diagL = math.max(3, math.round(barL * 0.68))
 
 		crosshairRoot.Size = UDim2.fromOffset(crossD, crossD)
 		crossRing.Size = UDim2.fromOffset(ringInnerD, ringInnerD)
@@ -4292,13 +4594,20 @@ do
 		crossBottom.Size = UDim2.fromOffset(barT, barL)
 		crossLeft.Size = UDim2.fromOffset(barL, barT)
 		crossRight.Size = UDim2.fromOffset(barL, barT)
+		for _, tick in ipairs(crossDiagParts) do
+			tick.Size = UDim2.fromOffset(diagL, math.max(1.5, barT * 0.8))
+		end
 		crossDot.Size = UDim2.fromOffset(dotD, dotD)
 
-		local revD = math.max(32, math.round(innerIdleD * 0.60))
+		local revD = math.max(34, math.round(innerIdleD * 0.62))
 		revolverRoot.Size = UDim2.fromOffset(revD, revD)
 		tgStroke.Thickness = math.max(1.5, math.round(D * 0.017))
 
+		local badgeD = math.clamp(math.round(D * 0.11), 8, 14)
+		gunDropBadge.Size = UDim2.fromOffset(badgeD, badgeD)
+
 		cooldownBarBg.Size = UDim2.fromOffset(math.round(innerIdleD * 0.58), math.max(5, math.round(D * 0.05)))
+		cooldownLabel.TextSize = math.clamp(math.round(D * 0.105), 9, 13)
 	end
 
 	local function resizeButtonShell(btn)
@@ -4427,7 +4736,7 @@ do
 			}):Play()
 			TweenService:Create(btn.spacerStroke, tweenInfo, {
 				Color = keepSpacerGold and CONFIG.GunGrabActiveColor or CONFIG.IdleSpacerColor,
-				Transparency = keepSpacerGold and 0.20 or CONFIG.IdleSpacerTransparency,
+				Transparency = keepSpacerGold and 0.15 or CONFIG.IdleSpacerTransparency,
 			}):Play()
 			TweenService:Create(btn.outerStroke, tweenInfo, {
 				Color = CONFIG.IdleOuterColor,
@@ -4467,12 +4776,14 @@ do
 		setRevolverVisual(gunGrabActive)
 	end)
 
+	-- Top StatusStrip with crisp vector pill icons + AutomaticSize
 	do
 		local strip = Instance.new("Frame")
 		strip.Name = "StatusStrip"
 		strip.AnchorPoint = Vector2.new(0.5, 0)
 		strip.Position = UDim2.new(0.5, 0, 0, 10)
-		strip.Size = UDim2.fromOffset(414, 28)
+		strip.Size = UDim2.fromOffset(0, 28)
+		strip.AutomaticSize = Enum.AutomaticSize.X
 		strip.BackgroundTransparency = 1
 		strip.Parent = screenGui
 
@@ -4485,24 +4796,110 @@ do
 			strip.Position = UDim2.new(0.5, 0, 0, topY)
 			local cam = getCamera()
 			local vpX = cam and cam.ViewportSize.X or 1280
-			stripScale.Scale = (vpX > 0 and vpX < 440) and math.clamp((vpX - 16) / 420, 0.62, 1) or 1
+			local needed = math.max(460, strip.AbsoluteSize.X + 20)
+			stripScale.Scale = (vpX > 0 and vpX < needed) and math.clamp((vpX - 16) / needed, 0.58, 1) or 1
 		end
-		syncStripLayout()
 
 		local layout = Instance.new("UIListLayout")
 		layout.FillDirection = Enum.FillDirection.Horizontal
 		layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		layout.VerticalAlignment = Enum.VerticalAlignment.Center
 		layout.Padding = UDim.new(0, 6)
 		layout.Parent = strip
 
-		local function makePill(width)
+		local function makeIconBox(parent)
+			local box = Instance.new("Frame")
+			box.Name = "Icon"
+			box.Size = UDim2.fromOffset(14, 14)
+			box.BackgroundTransparency = 1
+			box.LayoutOrder = 1
+			box.Parent = parent
+			return box
+		end
+
+		local function makeDot(parent, x, y, w, h, rot, radius)
+			local f = Instance.new("Frame")
+			f.AnchorPoint = Vector2.new(0.5, 0.5)
+			f.Position = UDim2.fromScale(x, y)
+			f.Size = UDim2.fromOffset(w, h)
+			f.Rotation = rot or 0
+			f.BackgroundColor3 = Color3.new(1, 1, 1)
+			f.BorderSizePixel = 0
+			f.Parent = parent
+			if radius then
+				local c = Instance.new("UICorner")
+				c.CornerRadius = UDim.new(radius, 0)
+				c.Parent = f
+			end
+			return f
+		end
+
+		local function buildAutoIcon(box)
+			local ring = Instance.new("Frame")
+			ring.AnchorPoint = Vector2.new(0.5, 0.5)
+			ring.Position = UDim2.fromScale(0.5, 0.5)
+			ring.Size = UDim2.fromOffset(10, 10)
+			ring.BackgroundTransparency = 1
+			ring.Parent = box
+			local rc = Instance.new("UICorner")
+			rc.CornerRadius = UDim.new(1, 0)
+			rc.Parent = ring
+			local rs = Instance.new("UIStroke")
+			rs.Thickness = 1.4
+			rs.Color = Color3.new(1, 1, 1)
+			rs.Parent = ring
+			local dot = makeDot(box, 0.5, 0.5, 3, 3, 0, 1)
+			local t = makeDot(box, 0.5, 0.10, 2, 3, 0, 0.5)
+			local b = makeDot(box, 0.5, 0.90, 2, 3, 0, 0.5)
+			return { fills = { dot, t, b }, strokes = { rs } }
+		end
+
+		local function buildWallbangIcon(box)
+			local wall = makeDot(box, 0.50, 0.50, 3, 12, 0, 0.25)
+			local bolt = makeDot(box, 0.48, 0.50, 12, 2, 0, 0.5)
+			local tip = makeDot(box, 0.86, 0.50, 4, 4, 45, 0.2)
+			return { fills = { wall, bolt, tip }, strokes = {} }
+		end
+
+		local function buildSyncIcon(box)
+			local leftNode = makeDot(box, 0.20, 0.50, 4, 4, 0, 1)
+			local rightNode = makeDot(box, 0.80, 0.50, 4, 4, 0, 1)
+			local link = makeDot(box, 0.50, 0.50, 8, 2, 0, 0.5)
+			return { fills = { leftNode, rightNode, link }, strokes = {} }
+		end
+
+		local function buildCoinIcon(box)
+			local ring = Instance.new("Frame")
+			ring.AnchorPoint = Vector2.new(0.5, 0.5)
+			ring.Position = UDim2.fromScale(0.5, 0.5)
+			ring.Size = UDim2.fromOffset(11, 11)
+			ring.BackgroundTransparency = 1
+			ring.Parent = box
+			local rc = Instance.new("UICorner")
+			rc.CornerRadius = UDim.new(1, 0)
+			rc.Parent = ring
+			local rs = Instance.new("UIStroke")
+			rs.Thickness = 1.6
+			rs.Color = Color3.new(1, 1, 1)
+			rs.Parent = ring
+			local slit = makeDot(box, 0.50, 0.50, 2, 6, 0, 0.5)
+			return { fills = { slit }, strokes = { rs } }
+		end
+
+		local function buildPredIcon(box)
+			local arc1 = makeDot(box, 0.22, 0.72, 3, 3, 0, 1)
+			local arc2 = makeDot(box, 0.50, 0.42, 3, 3, 0, 1)
+			local lead = makeDot(box, 0.80, 0.24, 5, 5, 0, 1)
+			return { fills = { arc1, arc2, lead }, strokes = {} }
+		end
+
+		local function makePill(iconBuilder)
 			local btn = Instance.new("TextButton")
-			btn.Size = UDim2.fromOffset(width, 26)
-			btn.BackgroundColor3 = CONFIG.IdleFillColor
-			btn.BackgroundTransparency = CONFIG.IdleFillTransparency
-			btn.Font = Enum.Font.GothamBold
-			btn.TextSize = 11
-			btn.TextColor3 = Color3.new(1, 1, 1)
+			btn.Size = UDim2.fromOffset(0, 26)
+			btn.AutomaticSize = Enum.AutomaticSize.X
+			btn.BackgroundColor3 = Color3.fromRGB(10, 14, 20)
+			btn.BackgroundTransparency = 0.32
+			btn.Text = ""
 			btn.AutoButtonColor = false
 			btn.Parent = strip
 
@@ -4516,28 +4913,65 @@ do
 			s.Color = CONFIG.IdleSpacerColor
 			s.Transparency = CONFIG.IdleSpacerTransparency
 			s.Parent = btn
-			return btn, s
+
+			local pad = Instance.new("UIPadding")
+			pad.PaddingLeft = UDim.new(0, 9)
+			pad.PaddingRight = UDim.new(0, 10)
+			pad.Parent = btn
+
+			local row = Instance.new("UIListLayout")
+			row.FillDirection = Enum.FillDirection.Horizontal
+			row.VerticalAlignment = Enum.VerticalAlignment.Center
+			row.Padding = UDim.new(0, 5)
+			row.SortOrder = Enum.SortOrder.LayoutOrder
+			row.Parent = btn
+
+			local iconBox = makeIconBox(btn)
+			local iconRefs = iconBuilder(iconBox)
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Size = UDim2.fromOffset(0, 26)
+			lbl.AutomaticSize = Enum.AutomaticSize.X
+			lbl.BackgroundTransparency = 1
+			lbl.Font = Enum.Font.GothamBold
+			lbl.TextSize = 11
+			lbl.TextColor3 = Color3.new(1, 1, 1)
+			lbl.LayoutOrder = 2
+			lbl.Parent = btn
+
+			return btn, s, lbl, iconRefs
 		end
 
-		local autoBtn, autoStroke = makePill(72)
-		local wbBtn, wbStroke = makePill(68)
-		local syncBtn, syncStroke = makePill(76)
-		local coinBtn, coinStroke = makePill(72)
-		local predBtn, predStroke = makePill(102)
+		local autoBtn, autoStroke, autoLbl, autoIcon = makePill(buildAutoIcon)
+		local wbBtn, wbStroke, wbLbl, wbIcon = makePill(buildWallbangIcon)
+		local syncBtn, syncStroke, syncLbl, syncIcon = makePill(buildSyncIcon)
+		local coinBtn, coinStroke, coinLbl, coinIcon = makePill(buildCoinIcon)
+		local predBtn, predStroke, predLbl, predIcon = makePill(buildPredIcon)
 
-		local function stylePill(btn, stroke, text, active, activeCol)
-			btn.Text = text
-			btn.TextColor3 = active and activeCol or Color3.fromRGB(200, 200, 200)
+		local function stylePill(stroke, lbl, iconRefs, text, active, activeCol)
+			local col = active and activeCol or Color3.fromRGB(185, 192, 204)
+			lbl.Text = text
+			lbl.TextColor3 = col
 			stroke.Color = active and activeCol or CONFIG.IdleSpacerColor
-			stroke.Transparency = active and 0.25 or CONFIG.IdleSpacerTransparency
+			stroke.Transparency = active and 0.22 or CONFIG.IdleSpacerTransparency
+			local iconTrans = active and 0.05 or 0.45
+			for _, f in ipairs(iconRefs.fills) do
+				f.BackgroundColor3 = col
+				f.BackgroundTransparency = iconTrans
+			end
+			for _, st in ipairs(iconRefs.strokes) do
+				st.Color = col
+				st.Transparency = iconTrans
+			end
 		end
 
 		refreshStatusPills = function()
-			stylePill(autoBtn, autoStroke, "AUTO [T]", CONFIG.AutoShoot, CONFIG.PredReadyColor)
-			stylePill(wbBtn, wbStroke, "WB [V]", CONFIG.Wallbang, CONFIG.PredWallbangColor)
-			stylePill(syncBtn, syncStroke, "SYNC [U]", CONFIG.UnmissableSync, CONFIG.ShotLineColor)
-			stylePill(coinBtn, coinStroke, "COIN [C]", CONFIG.CoinAura, CONFIG.CoinAuraColor)
-			stylePill(predBtn, predStroke, string.upper(Pred.getActiveMode()) .. " [P]", true, Color3.fromRGB(255, 255, 255))
+			stylePill(autoStroke, autoLbl, autoIcon, "AUTO [T]", CONFIG.AutoShoot, CONFIG.PredReadyColor)
+			stylePill(wbStroke, wbLbl, wbIcon, "WB [V]", CONFIG.Wallbang, CONFIG.PredWallbangColor)
+			stylePill(syncStroke, syncLbl, syncIcon, "SYNC [U]", CONFIG.UnmissableSync, CONFIG.ShotLineColor)
+			stylePill(coinStroke, coinLbl, coinIcon, "COIN [C]", CONFIG.CoinAura, CONFIG.CoinAuraColor)
+			stylePill(predStroke, predLbl, predIcon, string.upper(Pred.getActiveMode()) .. " [P]", true, Color3.fromRGB(240, 245, 255))
+			task.defer(syncStripLayout)
 		end
 
 		autoBtn.MouseButton1Click:Connect(function()
@@ -4569,6 +5003,7 @@ do
 		end)
 
 		refreshStatusPills()
+		syncStripLayout()
 	end
 end
 
@@ -4613,6 +5048,9 @@ end))
 local lastEspSync = 0
 local wasOnCooldown = false
 local lastGrabVisualState = false
+local lastCooldownText = ""
+local colCooldownLow = Color3.fromRGB(255, 175, 55)
+local colCooldownHigh = Color3.fromRGB(0, 235, 255)
 
 table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	Pred.update(dt)
@@ -4621,6 +5059,9 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		lastGrabVisualState = gunGrabActive
 		setRevolverVisual(gunGrabActive)
 	end
+
+	local dropAvailable = (activeGunDrop ~= nil and activeGunDrop.Parent ~= nil) and not localHasGun() and not isMurdererPlayer(localPlayer)
+	setGunDropBadge(dropAvailable, gunGrabActive)
 
 	local now = os.clock()
 	stepCoinAura(now, isShooting)
@@ -4636,12 +5077,32 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		local progress = math.clamp(1 - (remaining / total), 0, 1)
 		cooldownBarBg.Visible = true
 		cooldownBarFill.Size = UDim2.fromScale(progress, 1)
+		cooldownBarFill.BackgroundColor3 = colCooldownLow:Lerp(colCooldownHigh, progress)
+		cooldownLabel.Visible = true
+		local nextCdTxt = string.format("%.1fs", remaining)
+		if lastCooldownText ~= nextCdTxt then
+			lastCooldownText = nextCdTxt
+			cooldownLabel.Text = nextCdTxt
+		end
 		setCrosshairTransparency(CONFIG.CrosshairCooldownTransparency)
-	elseif wasOnCooldown then
-		wasOnCooldown = false
-		cooldownBarFill.Size = UDim2.fromScale(1, 1)
-		cooldownBarBg.Visible = false
-		setCrosshairTransparency(CONFIG.CrosshairTransparency)
+		setCrosshairStateColor(CONFIG.CrosshairColor)
+	else
+		if wasOnCooldown then
+			wasOnCooldown = false
+			cooldownBarFill.Size = UDim2.fromScale(1, 1)
+			cooldownBarBg.Visible = false
+			cooldownLabel.Visible = false
+			lastCooldownText = ""
+			setCrosshairTransparency(CONFIG.CrosshairTransparency)
+		end
+
+		if localHasGun() and tracker.player ~= nil and tracker.char ~= nil then
+			local targetCol = tracker.hasLOS and CONFIG.PredReadyColor
+				or (tracker.wallbangReady and CONFIG.PredWallbangColor or CONFIG.PredBlockedColor)
+			setCrosshairStateColor(targetCol)
+		else
+			setCrosshairStateColor(CONFIG.CrosshairColor)
+		end
 	end
 
 	if rolesDirty or (now - lastEspSync >= 0.25) then
@@ -4693,9 +5154,10 @@ screenGui.Destroying:Connect(function()
 	end
 	if predVisuals.dot then predVisuals.dot:Destroy() predVisuals.dot = nil end
 	if predVisuals.origin then predVisuals.origin:Destroy() predVisuals.origin = nil end
+	if predVisuals.drop then predVisuals.drop:Destroy() predVisuals.drop = nil end
 	for char in pairs(espCache) do
 		removePlayerESP(char)
 	end
 end)
 
-notify("Arethusa", "Loaded: Detailed Tracer + 7-Stud Coin Aura (C) + Unmissable Sync (U) + Pred (P) + WB (V).")
+notify("Arethusa", "Loaded: Tactical Icons + Fixed Jump/Fall Pred + 7-Stud Coin Aura (C) + Sync (U) + Pred (P) + WB (V).")
