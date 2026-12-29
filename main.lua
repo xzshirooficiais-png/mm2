@@ -9,6 +9,7 @@ local UserInputService = game:GetService("UserInputService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
 
 local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local camera = workspace.CurrentCamera
@@ -16,6 +17,13 @@ local camera = workspace.CurrentCamera
 local CONFIG = {
 	TargetWalkSpeed = 17,
 	GunAuraRadius = 7, -- 7-stud tight radius
+
+	-- Coin Aura (optimized 7-stud loop-teleport collector)
+	CoinAura = true, -- toggleable anytime with CoinAuraKey
+	CoinAuraKey = Enum.KeyCode.C,
+	CoinAuraRadius = 7, -- 7-stud tight radius
+	CoinAuraInterval = 0.05, -- 20 Hz throttle (zero lag)
+	CoinAuraColor = Color3.fromRGB(255, 205, 45),
 
 	-- Prediction Engine (8 MM2 Methods: IMM | Kalman | Parabolic | Strafe | Pursuit | Angular | Corner | Adaptive)
 	PredictionMode = "IMM", -- active method: "IMM", "Kalman", "Parabolic", "Strafe", "Pursuit", "Angular", "Corner", "Adaptive"
@@ -42,6 +50,7 @@ local CONFIG = {
 
 	-- Shot Tracer Line
 	ShowShotLine = true,
+	ShotLineDetailed = true, -- outer glow, traveling bolt, muzzle/impact rings & wallbang breach rings
 	ShotLineDuration = 0.70, -- seconds to fade out
 	ShotLineRadius = 0.06, -- cylinder radius (studs)
 	ShotLineColor = Color3.fromRGB(0, 235, 255),
@@ -102,6 +111,7 @@ for _, name in ipairs({
 	"ArethusaPredOrigin",
 	"ArethusaKnifeAimStart",
 	"ArethusaKnifeAimEnd",
+	"ArethusaTracerAnchor",
 }) do
 	local old = workspace:FindFirstChild(name)
 	if old then
@@ -156,6 +166,7 @@ local cooldownEnd = 0
 local cooldownTotal = CONFIG.ReloadTime
 local filterDirty = true
 local shotAdornmentParent = nil
+local shotAdornmentAnchor = nil
 
 local localState = {
 	char = nil,
@@ -216,8 +227,29 @@ local function refreshLocalState()
 end
 
 local function ensureLocalState()
-	if localState.dirty or localState.char ~= localPlayer.Character then
+	local char = localPlayer.Character
+	if localState.dirty or localState.char ~= char then
 		refreshLocalState()
+		return localState
+	end
+	if char then
+		if (localState.hrp and localState.hrp.Parent ~= char)
+			or (localState.hum and localState.hum.Parent ~= char)
+			or (localState.head and localState.head.Parent ~= char)
+		then
+			refreshLocalState()
+			return localState
+		end
+		local charGun = char:FindFirstChild("Gun")
+		if charGun then
+			if localState.gun ~= charGun or not localState.gunHandle or localState.gunHandle.Parent ~= charGun then
+				localState.gun = charGun
+				localState.gunHandle = charGun:FindFirstChild("Handle")
+				localState.hasGun = true
+			end
+		elseif localState.gun and localState.gun.Parent == char then
+			refreshLocalState()
+		end
 	end
 	return localState
 end
@@ -527,12 +559,17 @@ local function refreshWorldFilters()
 	local losFilter = {}
 	local innocentFilter = {}
 
-	for _, inst in ipairs({activeGunDrop, activeCylinder, predVisuals.dot, predVisuals.origin}) do
+	local function addWorldExcl(inst)
 		if inst then
 			table.insert(mapFilter, inst)
 			table.insert(losFilter, inst)
 		end
 	end
+	addWorldExcl(activeGunDrop)
+	addWorldExcl(activeCylinder)
+	addWorldExcl(predVisuals.dot)
+	addWorldExcl(predVisuals.origin)
+	addWorldExcl(shotAdornmentAnchor)
 
 	for _, p in ipairs(Players:GetPlayers()) do
 		local c = p.Character
@@ -2163,7 +2200,7 @@ function Pred.update(dt)
 	local shouldShow = CONFIG.ShowPredictionDot and (not CONFIG.ShowPredOnlyWithGun or hasGunNow)
 	if shouldShow then
 		Pred.ensureVisuals()
-		if predVisuals.dot and predVisuals.origin and tracker.aimPos and tracker.sourcePart then
+		if predVisuals.dot and predVisuals.origin and tracker.aimPos and tracker.sourcePart and tracker.sourcePart.Parent then
 			local col = tracker.hasLOS and CONFIG.PredReadyColor
 				or (tracker.wallbangReady and CONFIG.PredWallbangColor or CONFIG.PredBlockedColor)
 			predVisuals.origin.CFrame = CFrame.new(tracker.sourcePart.Position)
@@ -2386,26 +2423,46 @@ local function syncRoles()
 			end
 		end
 	end
+
+	for cachedChar in pairs(espCache) do
+		if not cachedChar.Parent then
+			removePlayerESP(cachedChar)
+		end
+	end
+end
+
+local function applyPlayerData(data)
+	playerData = data or {}
+	local foundSheriff = nil
+	for pName, info in pairs(playerData) do
+		if type(info) == "table" and info.Role == "Sheriff" then
+			foundSheriff = pName
+			break
+		end
+	end
+	roundSheriffName = foundSheriff
+	filterDirty = true
+	rolesDirty = true
 end
 
 task.spawn(function()
 	local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
 	local gp = remotes and remotes:WaitForChild("Gameplay", 10)
-	local pdc = gp and gp:WaitForChild("PlayerDataChanged", 10)
+	if not gp or not scriptActive then return end
+
+	local pdc = gp:WaitForChild("PlayerDataChanged", 10)
 	if pdc and scriptActive then
-		table.insert(connections, pdc.OnClientEvent:Connect(function(data)
-			playerData = data or {}
-			local foundSheriff = nil
-			for pName, info in pairs(playerData) do
-				if info.Role == "Sheriff" then
-					foundSheriff = pName
-					break
-				end
-			end
-			roundSheriffName = foundSheriff
-			filterDirty = true
-			rolesDirty = true
-		end))
+		table.insert(connections, pdc.OnClientEvent:Connect(applyPlayerData))
+	end
+
+	local getPd = gp:FindFirstChild("GetPlayerData")
+	if getPd and getPd:IsA("RemoteFunction") and scriptActive then
+		local okPd, data = pcall(function()
+			return getPd:InvokeServer()
+		end)
+		if okPd and type(data) == "table" and scriptActive then
+			applyPlayerData(data)
+		end
 	end
 end)
 
@@ -2776,7 +2833,7 @@ local function setupGunAura(gunDrop)
 		if flatDist <= CONFIG.GunAuraRadius and vertDist <= 8 and (now - lastPullAt) >= 0.08 then
 			local toGunVector = currentGunPos - hrp.Position
 			local obstruction = workspace:Raycast(hrp.Position, toGunVector, getMapParams())
-			if not obstruction then
+			if not obstruction or (obstruction.Position - currentGunPos).Magnitude <= 1.25 then
 				lastPullAt = now
 				pullGunDropToPlayer(activeGunDrop, hrp)
 			end
@@ -2810,10 +2867,200 @@ local function toggleGunGrabLoop()
 	end
 end
 
+-- ============================================================================
+-- 6B. OPTIMIZED 7-STUD COIN AURA (ZERO-LAG O(1) SWAP-REMOVE CACHE)
+-- ============================================================================
+local coinList = {}
+local coinHomeCF = {}
+local coinTouchCache = {}
+local coinIndex = {}
+local coinContainerConns = {}
+local lastCoinTick = 0
+local coinAuraRadSq = CONFIG.CoinAuraRadius * CONFIG.CoinAuraRadius
+
+local function untrackCoin(part)
+	local idx = coinIndex[part]
+	if idx then
+		local last = coinList[#coinList]
+		coinList[idx] = last
+		if last and last ~= part then
+			coinIndex[last] = idx
+		end
+		coinList[#coinList] = nil
+		coinIndex[part] = nil
+	end
+	coinHomeCF[part] = nil
+	coinTouchCache[part] = nil
+end
+
+local function resolveCoinPart(inst)
+	if inst:IsA("BasePart") then
+		return inst
+	end
+	if inst:IsA("Model") then
+		return inst:FindFirstChild("MainCoin")
+			or inst.PrimaryPart
+			or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function trackCoin(inst)
+	if not inst or not inst.Parent then return end
+	local part = resolveCoinPart(inst)
+	if not part or not part.Parent then return end
+	if coinIndex[part] then return end
+
+	local idx = #coinList + 1
+	coinList[idx] = part
+	coinIndex[part] = idx
+	coinHomeCF[part] = part.CFrame
+	coinTouchCache[part] = part:FindFirstChildWhichIsA("TouchTransmitter") or part:FindFirstChildWhichIsA("TouchTransmitter", true)
+end
+
+local function hookCoinContainer(container)
+	if not container or coinContainerConns[container] then return end
+	local cList = {}
+	coinContainerConns[container] = cList
+
+	for _, child in ipairs(container:GetChildren()) do
+		trackCoin(child)
+	end
+
+	table.insert(cList, container.ChildAdded:Connect(function(child)
+		if not scriptActive then return end
+		trackCoin(child)
+		if child:IsA("Model") and not resolveCoinPart(child) then
+			task.defer(function()
+				if scriptActive and child.Parent then
+					trackCoin(child)
+				end
+			end)
+		end
+	end))
+
+	table.insert(cList, container.ChildRemoved:Connect(function(child)
+		if child:IsA("BasePart") then
+			untrackCoin(child)
+		elseif child:IsA("Model") then
+			for _, sub in ipairs(child:GetChildren()) do
+				if coinIndex[sub] then
+					untrackCoin(sub)
+				end
+			end
+		end
+	end))
+
+	table.insert(cList, container.AncestryChanged:Connect(function(_, newParent)
+		if not newParent then
+			clearConnList(cList)
+			coinContainerConns[container] = nil
+			for i = #coinList, 1, -1 do
+				local p = coinList[i]
+				if not p.Parent or p:IsDescendantOf(container) then
+					untrackCoin(p)
+				end
+			end
+		end
+	end))
+end
+
+local function restoreTrackedCoins()
+	for i = #coinList, 1, -1 do
+		local coin = coinList[i]
+		if not coin or not coin.Parent then
+			untrackCoin(coin)
+		else
+			local home = coinHomeCF[coin]
+			if home and (coin.Position - home.Position).Magnitude > 0.25 then
+				coin.CFrame = home
+			end
+		end
+	end
+end
+
+local function stepCoinAura(now, isShootingNow)
+	if not CONFIG.CoinAura then return end
+	if isShootingNow then return end
+	if (now - lastCoinTick) < CONFIG.CoinAuraInterval then return end
+	lastCoinTick = now
+
+	local n = #coinList
+	if n == 0 then return end
+
+	local ls = ensureLocalState()
+	local hrp = ls.hrp
+	local hum = ls.hum
+	if not hrp or not hum or hum.Health <= 0 then return end
+
+	local myCF = hrp.CFrame
+	local mx, my, mz = myCF.X, myCF.Y, myCF.Z
+	local maxRadSq = coinAuraRadSq
+
+	local i = 1
+	while i <= #coinList do
+		local coin = coinList[i]
+		if not coin or not coin.Parent then
+			untrackCoin(coin)
+		elseif coin.Transparency >= 0.99 then
+			i = i + 1
+		else
+			local home = coinHomeCF[coin]
+			if not home then
+				home = coin.CFrame
+				coinHomeCF[coin] = home
+			end
+
+			local hp = home.Position
+			local dx = hp.X - mx
+			local dy = hp.Y - my
+			local dz = hp.Z - mz
+			local distSq = dx * dx + dy * dy + dz * dz
+
+			if distSq <= maxRadSq then
+				coin.CFrame = myCF
+				coin.AssemblyLinearVelocity = Vector3.zero
+				coin.AssemblyAngularVelocity = Vector3.zero
+
+				if firetouchinterest then
+					local touch = coinTouchCache[coin]
+					if not touch or touch.Parent ~= coin then
+						touch = coin:FindFirstChildWhichIsA("TouchTransmitter") or coin:FindFirstChildWhichIsA("TouchTransmitter", true)
+						coinTouchCache[coin] = touch
+					end
+					if touch then
+						pcall(firetouchinterest, hrp, coin, 0)
+						pcall(firetouchinterest, hrp, coin, 1)
+					end
+				end
+			elseif (coin.Position - hp).Magnitude > 0.5 then
+				coin.CFrame = home
+			end
+			i = i + 1
+		end
+	end
+end
+
+pcall(function()
+	for _, tagged in ipairs(CollectionService:GetTagged("ServerCoinPart")) do
+		trackCoin(tagged)
+	end
+	table.insert(connections, CollectionService:GetInstanceAddedSignal("ServerCoinPart"):Connect(function(inst)
+		if scriptActive then trackCoin(inst) end
+	end))
+	table.insert(connections, CollectionService:GetInstanceRemovedSignal("ServerCoinPart"):Connect(untrackCoin))
+end)
+
 table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 	local name = desc.Name
 	if name == "GunDrop" then
 		setupGunAura(desc)
+		return
+	elseif name == "CoinContainer" then
+		hookCoinContainer(desc)
+		return
+	elseif name == "Coin_Server" then
+		trackCoin(desc)
 		return
 	elseif name == "Trap" then
 		task.defer(function()
@@ -2839,6 +3086,8 @@ end))
 table.insert(connections, workspace.DescendantRemoving:Connect(function(desc)
 	if desc == activeGunDrop then
 		cleanupGunAura()
+	elseif coinIndex[desc] then
+		untrackCoin(desc)
 	end
 end))
 
@@ -2850,6 +3099,10 @@ task.spawn(function()
 		local name = desc.Name
 		if name == "GunDrop" and not activeGunDrop then
 			setupGunAura(desc)
+		elseif name == "CoinContainer" then
+			hookCoinContainer(desc)
+		elseif name == "Coin_Server" then
+			trackCoin(desc)
 		elseif name == "Trap" then
 			applyTrapESP(desc)
 		elseif CONFIG.FPSBooster and (desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Smoke") or desc:IsA("Fire") or desc:IsA("Sparkles")) then
@@ -2864,10 +3117,30 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- 7. SHOT TRACER, REMOTE RESOLVER & COLLINEAR UNMISSABLE SYNC
+-- 7. DETAILED SHOT TRACER, REMOTE RESOLVER & COLLINEAR UNMISSABLE SYNC
 -- ============================================================================
 local isShooting = false
 local lastFailedAutoPeek = 0
+
+local function ensureShotAnchor()
+	if shotAdornmentAnchor and shotAdornmentAnchor.Parent == workspace then
+		return shotAdornmentAnchor
+	end
+	local anchor = Instance.new("Part")
+	anchor.Name = "ArethusaTracerAnchor"
+	anchor.Size = Vector3.new(1, 1, 1)
+	anchor.CFrame = CFrame.identity
+	anchor.Transparency = 1
+	anchor.Anchored = true
+	anchor.CanCollide = false
+	anchor.CanTouch = false
+	anchor.CanQuery = false
+	anchor.CastShadow = false
+	anchor.Parent = workspace
+	shotAdornmentAnchor = anchor
+	filterDirty = true
+	return anchor
+end
 
 local function spawnShotLine(startPos, endPos, isWallbang)
 	if not CONFIG.ShowShotLine then return end
@@ -2876,56 +3149,192 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 	if dist < 0.25 then return end
 
 	local col = isWallbang and CONFIG.ShotWallbangColor or CONFIG.ShotLineColor
+	local dir = delta / dist
 	local mid = startPos + delta * 0.5
 	local lookCF = CFrame.lookAt(mid, endPos)
 	local dur = CONFIG.ShotLineDuration
-	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	local adornee = (shotAdornmentParent and ensureShotAnchor()) or workspace:FindFirstChildOfClass("Terrain")
 
-	if terrain and shotAdornmentParent then
-		local beamCyl = Instance.new("CylinderHandleAdornment")
+	if adornee and shotAdornmentParent then
+		local r = CONFIG.ShotLineRadius
+		local fadeOut = TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		local flashOut = TweenInfo.new(dur * 0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		local ringOut = TweenInfo.new(dur * 0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+		local activeVisuals = {}
+
+		local function reg(obj)
+			table.insert(activeVisuals, obj)
+			return obj
+		end
+
+		if CONFIG.ShotLineDetailed then
+			-- 1. Wide soft outer glow sleeve
+			local outerGlow = reg(Instance.new("CylinderHandleAdornment"))
+			outerGlow.Name = "ArethusaShotGlow"
+			outerGlow.Adornee = adornee
+			outerGlow.CFrame = lookCF
+			outerGlow.Height = dist
+			outerGlow.Radius = r * 2.5
+			outerGlow.Color3 = col
+			outerGlow.Transparency = 0.72
+			outerGlow.AlwaysOnTop = true
+			outerGlow.ZIndex = 1
+			outerGlow.Parent = shotAdornmentParent
+			TweenService:Create(outerGlow, fadeOut, { Transparency = 1, Radius = r * 0.35 }):Play()
+		end
+
+		-- 2. Main colored beam
+		local beamCyl = reg(Instance.new("CylinderHandleAdornment"))
 		beamCyl.Name = "ArethusaShotLine"
-		beamCyl.Adornee = terrain
+		beamCyl.Adornee = adornee
 		beamCyl.CFrame = lookCF
 		beamCyl.Height = dist
-		beamCyl.Radius = CONFIG.ShotLineRadius
+		beamCyl.Radius = r
 		beamCyl.Color3 = col
 		beamCyl.Transparency = 0.08
 		beamCyl.AlwaysOnTop = true
 		beamCyl.ZIndex = 2
 		beamCyl.Parent = shotAdornmentParent
+		TweenService:Create(beamCyl, fadeOut, { Transparency = 1, Radius = 0.005 }):Play()
 
-		local coreCyl = Instance.new("CylinderHandleAdornment")
+		-- 3. Hot white inner core
+		local coreCyl = reg(Instance.new("CylinderHandleAdornment"))
 		coreCyl.Name = "ArethusaShotCore"
-		coreCyl.Adornee = terrain
+		coreCyl.Adornee = adornee
 		coreCyl.CFrame = lookCF
 		coreCyl.Height = dist
-		coreCyl.Radius = CONFIG.ShotLineRadius * 0.42
+		coreCyl.Radius = r * 0.42
 		coreCyl.Color3 = Color3.new(1, 1, 1)
 		coreCyl.Transparency = 0
 		coreCyl.AlwaysOnTop = true
 		coreCyl.ZIndex = 3
 		coreCyl.Parent = shotAdornmentParent
+		TweenService:Create(coreCyl, fadeOut, { Transparency = 1, Radius = 0.002 }):Play()
 
-		local impactSphere = Instance.new("SphereHandleAdornment")
+		if CONFIG.ShotLineDetailed then
+			-- 4. High-velocity traveling projectile bolt along the tracer
+			local segLen = math.min(5.5, dist * 0.32)
+			local travelDist = math.max(0.1, dist - segLen)
+			local boltStart = startPos + dir * (segLen * 0.5)
+			local boltEnd = startPos + dir * (travelDist + segLen * 0.5)
+			local boltCyl = reg(Instance.new("CylinderHandleAdornment"))
+			boltCyl.Name = "ArethusaShotBolt"
+			boltCyl.Adornee = adornee
+			boltCyl.CFrame = CFrame.lookAt(boltStart, endPos)
+			boltCyl.Height = segLen
+			boltCyl.Radius = r * 1.45
+			boltCyl.Color3 = Color3.new(1, 1, 1)
+			boltCyl.Transparency = 0
+			boltCyl.AlwaysOnTop = true
+			boltCyl.ZIndex = 4
+			boltCyl.Parent = shotAdornmentParent
+			local boltDur = math.clamp(dist / 260, 0.09, math.min(0.24, dur * 0.42))
+			TweenService:Create(boltCyl, TweenInfo.new(boltDur, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+				CFrame = CFrame.lookAt(boltEnd, endPos + dir),
+				Transparency = 1,
+				Radius = r * 0.2,
+			}):Play()
+
+			-- 5. Muzzle flash + expanding muzzle ring
+			local muzzleFlash = reg(Instance.new("SphereHandleAdornment"))
+			muzzleFlash.Name = "ArethusaShotMuzzle"
+			muzzleFlash.Adornee = adornee
+			muzzleFlash.CFrame = CFrame.new(startPos)
+			muzzleFlash.Radius = 0.20
+			muzzleFlash.Color3 = Color3.new(1, 1, 1)
+			muzzleFlash.Transparency = 0.05
+			muzzleFlash.AlwaysOnTop = true
+			muzzleFlash.ZIndex = 4
+			muzzleFlash.Parent = shotAdornmentParent
+			TweenService:Create(muzzleFlash, flashOut, { Transparency = 1, Radius = 0.02 }):Play()
+
+			local muzzleRing = reg(Instance.new("CylinderHandleAdornment"))
+			muzzleRing.Name = "ArethusaShotMuzzleRing"
+			muzzleRing.Adornee = adornee
+			muzzleRing.CFrame = CFrame.lookAt(startPos, endPos)
+			muzzleRing.Height = 0.08
+			muzzleRing.Radius = 0.14
+			muzzleRing.InnerRadius = 0.08
+			muzzleRing.Color3 = col
+			muzzleRing.Transparency = 0.12
+			muzzleRing.AlwaysOnTop = true
+			muzzleRing.ZIndex = 3
+			muzzleRing.Parent = shotAdornmentParent
+			TweenService:Create(muzzleRing, ringOut, { Transparency = 1, Radius = 0.52, InnerRadius = 0.46 }):Play()
+
+			-- 6. Expanding impact shockwave ring
+			local impactRing = reg(Instance.new("CylinderHandleAdornment"))
+			impactRing.Name = "ArethusaShotImpactRing"
+			impactRing.Adornee = adornee
+			impactRing.CFrame = CFrame.lookAt(endPos, endPos + dir)
+			impactRing.Height = 0.09
+			impactRing.Radius = 0.20
+			impactRing.InnerRadius = 0.12
+			impactRing.Color3 = col
+			impactRing.Transparency = 0.08
+			impactRing.AlwaysOnTop = true
+			impactRing.ZIndex = 4
+			impactRing.Parent = shotAdornmentParent
+			TweenService:Create(impactRing, ringOut, { Transparency = 1, Radius = 0.95, InnerRadius = 0.86 }):Play()
+
+			-- 7. Wallbang entry & exit breach rings on map geometry
+			if isWallbang then
+				local mParams = getMapParams()
+				local entryHit = workspace:Raycast(startPos, delta, mParams)
+				if entryHit then
+					local entryRing = reg(Instance.new("CylinderHandleAdornment"))
+					entryRing.Name = "ArethusaShotWallEntry"
+					entryRing.Adornee = adornee
+					entryRing.CFrame = CFrame.lookAt(entryHit.Position, entryHit.Position + entryHit.Normal)
+					entryRing.Height = 0.07
+					entryRing.Radius = 0.18
+					entryRing.InnerRadius = 0.11
+					entryRing.Color3 = col
+					entryRing.Transparency = 0.05
+					entryRing.AlwaysOnTop = true
+					entryRing.ZIndex = 4
+					entryRing.Parent = shotAdornmentParent
+					TweenService:Create(entryRing, fadeOut, { Transparency = 1, Radius = 0.72, InnerRadius = 0.65 }):Play()
+
+					local exitHit = workspace:Raycast(endPos, -delta, mParams)
+					if exitHit and (exitHit.Position - entryHit.Position).Magnitude > 0.35 then
+						local exitRing = reg(Instance.new("CylinderHandleAdornment"))
+						exitRing.Name = "ArethusaShotWallExit"
+						exitRing.Adornee = adornee
+						exitRing.CFrame = CFrame.lookAt(exitHit.Position, exitHit.Position + exitHit.Normal)
+						exitRing.Height = 0.07
+						exitRing.Radius = 0.18
+						exitRing.InnerRadius = 0.11
+						exitRing.Color3 = Color3.new(1, 1, 1)
+						exitRing.Transparency = 0.05
+						exitRing.AlwaysOnTop = true
+						exitRing.ZIndex = 4
+						exitRing.Parent = shotAdornmentParent
+						TweenService:Create(exitRing, fadeOut, { Transparency = 1, Radius = 0.72, InnerRadius = 0.65 }):Play()
+					end
+				end
+			end
+		end
+
+		-- 8. Impact core flash sphere
+		local impactSphere = reg(Instance.new("SphereHandleAdornment"))
 		impactSphere.Name = "ArethusaShotImpact"
-		impactSphere.Adornee = terrain
+		impactSphere.Adornee = adornee
 		impactSphere.CFrame = CFrame.new(endPos)
-		impactSphere.Radius = 0.30
-		impactSphere.Color3 = col
+		impactSphere.Radius = CONFIG.ShotLineDetailed and 0.36 or 0.30
+		impactSphere.Color3 = CONFIG.ShotLineDetailed and Color3.new(1, 1, 1) or col
 		impactSphere.Transparency = 0.05
 		impactSphere.AlwaysOnTop = true
-		impactSphere.ZIndex = 3
+		impactSphere.ZIndex = 4
 		impactSphere.Parent = shotAdornmentParent
-
-		local ti = TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-		TweenService:Create(beamCyl, ti, { Transparency = 1, Radius = 0.005 }):Play()
-		TweenService:Create(coreCyl, ti, { Transparency = 1, Radius = 0.002 }):Play()
-		TweenService:Create(impactSphere, ti, { Transparency = 1, Radius = 0.02 }):Play()
+		TweenService:Create(impactSphere, fadeOut, { Transparency = 1, Radius = 0.02 }):Play()
 
 		task.delay(dur + 0.05, function()
-			if beamCyl and beamCyl.Parent then beamCyl:Destroy() end
-			if coreCyl and coreCyl.Parent then coreCyl:Destroy() end
-			if impactSphere and impactSphere.Parent then impactSphere:Destroy() end
+			for _, obj in ipairs(activeVisuals) do
+				if obj and obj.Parent then
+					obj:Destroy()
+				end
+			end
 		end)
 	else
 		local tracer = Instance.new("Part")
@@ -3409,21 +3818,53 @@ do
 	screenGui.DisplayOrder = 999
 	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-	local adornRoot = nil
-	local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
-	if okCg and cg then
-		adornRoot = cg
-	elseif playerGui then
-		adornRoot = playerGui
-	else
-		adornRoot = workspace
+	local attachedParent = nil
+	local okHui, hui = pcall(function() return gethui() end)
+	if okHui and typeof(hui) == "Instance" then
+		local existing = hui:FindFirstChild(CONFIG.GuiName)
+		if existing then existing:Destroy() end
+		if pcall(function() screenGui.Parent = hui end) and screenGui.Parent == hui then
+			attachedParent = hui
+		end
 	end
-	local oldAdorns = adornRoot:FindFirstChild("ArethusaAdornments")
-	if oldAdorns then oldAdorns:Destroy() end
+
+	if not attachedParent then
+		local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+		if okCore and coreGui then
+			local existing = coreGui:FindFirstChild(CONFIG.GuiName)
+			if existing then existing:Destroy() end
+			if pcall(function() screenGui.Parent = coreGui end) and screenGui.Parent == coreGui then
+				attachedParent = coreGui
+			end
+		end
+	end
+
+	if not attachedParent then
+		local pg = localPlayer:WaitForChild("PlayerGui")
+		local existing = pg:FindFirstChild(CONFIG.GuiName)
+		if existing then existing:Destroy() end
+		screenGui.Parent = pg
+		attachedParent = pg
+	end
+
 	local adornFolder = Instance.new("Folder")
 	adornFolder.Name = "ArethusaAdornments"
-	adornFolder.Parent = adornRoot
+	local adornAttached = false
+	for _, root in ipairs({ attachedParent, playerGui }) do
+		if root then
+			local old = root:FindFirstChild("ArethusaAdornments")
+			if old then pcall(function() old:Destroy() end) end
+			if pcall(function() adornFolder.Parent = root end) and adornFolder.Parent == root then
+				adornAttached = true
+				break
+			end
+		end
+	end
+	if not adornAttached then
+		adornFolder.Parent = screenGui
+	end
 	shotAdornmentParent = adornFolder
+	ensureShotAnchor()
 
 	local function createCircleButtonShell(rootName)
 		local btnRoot = Instance.new("Frame")
@@ -3794,34 +4235,6 @@ do
 		if scriptActive then syncLayout() end
 	end)
 
-	local attachedParent = nil
-	local okHui, hui = pcall(function() return gethui() end)
-	if okHui and typeof(hui) == "Instance" then
-		local existing = hui:FindFirstChild(CONFIG.GuiName)
-		if existing then existing:Destroy() end
-		if pcall(function() screenGui.Parent = hui end) and screenGui.Parent == hui then
-			attachedParent = hui
-		end
-	end
-
-	if not attachedParent then
-		local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
-		if okCore and coreGui then
-			local existing = coreGui:FindFirstChild(CONFIG.GuiName)
-			if existing then existing:Destroy() end
-			if pcall(function() screenGui.Parent = coreGui end) and screenGui.Parent == coreGui then
-				attachedParent = coreGui
-			end
-		end
-	end
-
-	if not attachedParent then
-		local pg = localPlayer:WaitForChild("PlayerGui")
-		local existing = pg:FindFirstChild(CONFIG.GuiName)
-		if existing then existing:Destroy() end
-		screenGui.Parent = pg
-	end
-
 	local tweenInfo = TweenInfo.new(0.06, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
 	applyState = function(btn, pressed, keepSpacerGold)
@@ -3891,7 +4304,7 @@ do
 		strip.Name = "StatusStrip"
 		strip.AnchorPoint = Vector2.new(0.5, 0)
 		strip.Position = UDim2.new(0.5, 0, 0, 10)
-		strip.Size = UDim2.fromOffset(336, 28)
+		strip.Size = UDim2.fromOffset(414, 28)
 		strip.BackgroundTransparency = 1
 		strip.Parent = screenGui
 
@@ -3928,6 +4341,7 @@ do
 		local autoBtn, autoStroke = makePill(72)
 		local wbBtn, wbStroke = makePill(68)
 		local syncBtn, syncStroke = makePill(76)
+		local coinBtn, coinStroke = makePill(72)
 		local predBtn, predStroke = makePill(102)
 
 		local function stylePill(btn, stroke, text, active, activeCol)
@@ -3941,6 +4355,7 @@ do
 			stylePill(autoBtn, autoStroke, "AUTO [T]", CONFIG.AutoShoot, CONFIG.PredReadyColor)
 			stylePill(wbBtn, wbStroke, "WB [V]", CONFIG.Wallbang, CONFIG.PredWallbangColor)
 			stylePill(syncBtn, syncStroke, "SYNC [U]", CONFIG.UnmissableSync, CONFIG.ShotLineColor)
+			stylePill(coinBtn, coinStroke, "COIN [C]", CONFIG.CoinAura, CONFIG.CoinAuraColor)
 			stylePill(predBtn, predStroke, string.upper(Pred.getActiveMode()) .. " [P]", true, Color3.fromRGB(255, 255, 255))
 		end
 
@@ -3958,6 +4373,14 @@ do
 			CONFIG.UnmissableSync = not CONFIG.UnmissableSync
 			refreshStatusPills()
 			notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
+		end)
+		coinBtn.MouseButton1Click:Connect(function()
+			CONFIG.CoinAura = not CONFIG.CoinAura
+			if not CONFIG.CoinAura then
+				restoreTrackedCoins()
+			end
+			refreshStatusPills()
+			notify("Coin Aura", CONFIG.CoinAura and "ON (7-stud loop-teleport)" or "OFF")
 		end)
 		predBtn.MouseButton1Click:Connect(function()
 			Pred.cycleMode()
@@ -3996,10 +4419,17 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 		CONFIG.UnmissableSync = not CONFIG.UnmissableSync
 		if refreshStatusPills then refreshStatusPills() end
 		notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
+	elseif input.KeyCode == CONFIG.CoinAuraKey then
+		CONFIG.CoinAura = not CONFIG.CoinAura
+		if not CONFIG.CoinAura then
+			restoreTrackedCoins()
+		end
+		if refreshStatusPills then refreshStatusPills() end
+		notify("Coin Aura", CONFIG.CoinAura and "ON (7-stud loop-teleport)" or "OFF")
 	end
 end))
 
--- Main Heartbeat loop: Prediction + Loading Bar + ESP + AutoShoot
+-- Main Heartbeat loop: Prediction + Coin Aura + Loading Bar + ESP + AutoShoot
 local lastEspSync = 0
 local wasOnCooldown = false
 local lastGrabVisualState = false
@@ -4013,6 +4443,8 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local now = os.clock()
+	stepCoinAura(now, isShooting)
+
 	if not localHasGun() then
 		cooldownEnd = 0
 	end
@@ -4053,6 +4485,15 @@ end))
 screenGui.Destroying:Connect(function()
 	scriptActive = false
 	gunGrabActive = false
+	restoreTrackedCoins()
+	for _, cList in pairs(coinContainerConns) do
+		clearConnList(cList)
+	end
+	table.clear(coinContainerConns)
+	table.clear(coinList)
+	table.clear(coinHomeCF)
+	table.clear(coinTouchCache)
+	table.clear(coinIndex)
 	clearConnList(localCharConns)
 	clearConnList(localBpConns)
 	for _, conn in ipairs(connections) do
@@ -4066,6 +4507,10 @@ screenGui.Destroying:Connect(function()
 		shotAdornmentParent:Destroy()
 		shotAdornmentParent = nil
 	end
+	if shotAdornmentAnchor and shotAdornmentAnchor.Parent then
+		shotAdornmentAnchor:Destroy()
+		shotAdornmentAnchor = nil
+	end
 	if predVisuals.dot then predVisuals.dot:Destroy() predVisuals.dot = nil end
 	if predVisuals.origin then predVisuals.origin:Destroy() predVisuals.origin = nil end
 	for char in pairs(espCache) do
@@ -4073,4 +4518,4 @@ screenGui.Destroying:Connect(function()
 	end
 end)
 
-notify("Arethusa", "Loaded: Unmissable Collinear Sync (U) + 8-Model Prediction (P) + Wallbang (V).")
+notify("Arethusa", "Loaded: Detailed Tracer + 7-Stud Coin Aura (C) + Unmissable Sync (U) + Pred (P) + WB (V).")
