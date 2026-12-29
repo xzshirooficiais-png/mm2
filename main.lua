@@ -795,6 +795,10 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 		return nil, nil, nil, false, false
 	end
 
+	local ls = ensureLocalState()
+	local checkSecond = (nOrigins >= 2) and (ls.hrp ~= nil)
+		and (Vector3.new(ls.hrp.AssemblyLinearVelocity.X, 0, ls.hrp.AssemblyLinearVelocity.Z).Magnitude > 2.0)
+
 	local priorityList = Pred.getDynamicPartPriority()
 	local sawInnocentBlock = false
 
@@ -804,7 +808,7 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 		if part and part:IsA("BasePart") then
 			local pt = part.Position + delta
 			if isClearFromOrigin(origins[1], pt, params) then
-				if nOrigins < 2 or isClearFromOrigin(origins[2], pt, params) then
+				if (not checkSecond) or isClearFromOrigin(origins[2], pt, params) then
 					if not isLineBlockedByInnocent(origins[1], pt) then
 						return pt, partName, part, true, false
 					else
@@ -1057,8 +1061,13 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 		return Vector3.new(startPos.X, startPos.Y, startPos.Z)
 	end
 
-	local midHit = workspace:Raycast(Vector3.new(0.5 * (startPos.X + destXZ.X), startPos.Y + 3.2, 0.5 * (startPos.Z + destXZ.Z)), VEC_DOWN_10, mParams)
-	local destHit = workspace:Raycast(Vector3.new(destXZ.X, startPos.Y + 3.2, destXZ.Z), VEC_DOWN_14, mParams)
+	local topOffset = 3.2
+	local lowCeil = workspace:Raycast(startPos, Vector3.new(0, topOffset, 0), mParams)
+	if lowCeil then
+		topOffset = math.max(0.25, (lowCeil.Position.Y - startPos.Y) - 0.2)
+	end
+	local midHit = workspace:Raycast(Vector3.new(0.5 * (startPos.X + destXZ.X), startPos.Y + topOffset, 0.5 * (startPos.Z + destXZ.Z)), VEC_DOWN_10, mParams)
+	local destHit = workspace:Raycast(Vector3.new(destXZ.X, startPos.Y + topOffset, destXZ.Z), VEC_DOWN_14, mParams)
 	local minDropY = startPos.Y + math.min(0, velY) * t - 0.5 * g * t * t
 
 	if destHit then
@@ -1821,6 +1830,10 @@ function Pred.getAnglePriorWeights()
 end
 
 function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
+	if Pred.getActiveMode() ~= "IMM" then
+		return
+	end
+
 	local imm = tracker.imm
 	local forecasts = imm.forecasts
 
@@ -1837,14 +1850,18 @@ function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
 		local switchBudget = 1 - stay
 		local priorW = Pred.getAnglePriorWeights()
 		local mu = imm.mu
+		local timeRatio = math.clamp((now - evalEntry.t0) / evalEntry.h, 0.75, 1.65)
+		local pos0 = evalEntry.pos0
 
 		local sum = 0
 		local bestIdx, bestVal = 1, -1
 		local nextMu = imm.sharp
 		for i = 1, 7 do
 			local p = evalEntry.preds[i]
-			local ex = pos.X - p.X
-			local ez = pos.Z - p.Z
+			local px = pos0.X + (p.X - pos0.X) * timeRatio
+			local pz = pos0.Z + (p.Z - pos0.Z) * timeRatio
+			local ex = pos.X - px
+			local ez = pos.Z - pz
 			local err2 = ex * ex + ez * ez
 			local like = math.exp(-math.min(18, err2 * inv2Var)) + 0.004
 			local mixed = stay * mu[i] + switchBudget * priorW[i]
@@ -1878,6 +1895,9 @@ function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
 		local p7 = Pred.forecastAdaptiveXZ(pos, h)
 
 		table.insert(forecasts, {
+			t0 = now,
+			h = h,
+			pos0 = pos,
 			evalAt = now + h,
 			preds = { p1, p2, p3, p4, p5, p6, p7 },
 		})
@@ -2592,8 +2612,10 @@ local function pullGunDropToPlayer(gunDrop, hrp)
 		local touch = gunDrop:FindFirstChildWhichIsA("TouchTransmitter", true) or gunDrop
 		local touchPart = touch:IsA("TouchTransmitter") and touch.Parent or touch
 		if touchPart and touchPart:IsA("BasePart") then
-			firetouchinterest(hrp, touchPart, 0)
-			firetouchinterest(hrp, touchPart, 1)
+			pcall(function()
+				firetouchinterest(hrp, touchPart, 0)
+				firetouchinterest(hrp, touchPart, 1)
+			end)
 		end
 	end
 end
@@ -3006,7 +3028,6 @@ end
 local function resolveGunShooter(gun)
 	if not gun then return nil, nil end
 
-	-- MM2 Gun contains a folder/script named "KnifeLocal" housing CreateBeam
 	local knifeLocal = gun:FindFirstChild("KnifeLocal")
 	if knifeLocal then
 		local cb = knifeLocal:FindFirstChild("CreateBeam")
@@ -3281,6 +3302,9 @@ local function shootMurderer(silentNoNotify)
 			if peekCF then
 				didWallbang = needsWallbang
 				local savedCF = myHRP.CFrame
+				local savedVel = myHRP.AssemblyLinearVelocity
+				local savedAutoRotate = myHum.AutoRotate
+				myHum.AutoRotate = false
 				if myHum.Sit then
 					myHum.Sit = false
 				end
@@ -3293,27 +3317,28 @@ local function shootMurderer(silentNoNotify)
 						myHRP.CFrame = peekCF
 					end
 				end)
-				task.delay(0.45, function()
+				task.delay(0.50, function()
 					holding = false
 				end)
 
 				local baseSync = needsWallbang and CONFIG.WallbangPeekWait or CONFIG.UnmissableSyncWait
-				local peekSync = math.clamp(baseSync + tracker.pingJitter * 0.35, 0.062, 0.115)
+				local peekSync = math.clamp(math.max(baseSync, tracker.smoothPing * 0.35 + 0.045) + tracker.pingJitter * 0.35, 0.065, 0.175)
 				local okPeek, peekErr = pcall(function()
 					myHRP.AssemblyLinearVelocity = Vector3.zero
 					myHRP.CFrame = peekCF
 					task.wait(peekSync)
 
 					if not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then return end
-					Pred.solveFinalAim(0, true, true, { peekCF.Position })
+					local estHandlePos = (peekCF * CFrame.new(1.25, 0.45, -0.6)).Position
+					Pred.solveFinalAim(0, true, true, { estHandlePos, peekCF.Position })
 					local freshTarget = tracker.aimPos or targetPos
 					local losOk = tracker.hasLOS or (not silentNoNotify)
-					if losOk and not isLineBlockedByInnocent(peekCF.Position, freshTarget) then
+					if losOk and not isLineBlockedByInnocent(estHandlePos, freshTarget) then
 						shotVisualTarget = freshTarget
 						cooldownTotal = reloadSec
 						cooldownEnd = os.clock() + reloadSec
 						didFire = true
-						fireGunRemoteAsync("CreateBeam", gunRemote, peekCF.Position, freshTarget)
+						fireGunRemoteAsync("CreateBeam", gunRemote, estHandlePos, freshTarget)
 						RunService.Heartbeat:Wait()
 						RunService.Heartbeat:Wait()
 					elseif silentNoNotify then
@@ -3323,8 +3348,11 @@ local function shootMurderer(silentNoNotify)
 
 				holding = false
 				holdConn:Disconnect()
+				if myHum and myHum.Parent then
+					myHum.AutoRotate = savedAutoRotate
+				end
 				if myHRP and myHRP.Parent then
-					myHRP.AssemblyLinearVelocity = Vector3.zero
+					myHRP.AssemblyLinearVelocity = savedVel
 					myHRP.AssemblyAngularVelocity = Vector3.zero
 					myHRP.CFrame = savedCF
 				end
@@ -3355,10 +3383,10 @@ local function shootMurderer(silentNoNotify)
 end
 
 -- ============================================================================
--- 8. ON-SCREEN BUTTONS (CROSSHAIR SHOOT + REVOLVER GUN-GRAB + LOADING BAR)
+-- 8. ON-SCREEN BUTTONS (CROSSHAIR SHOOT + REVOLVER GUN-GRAB + STATUS STRIP)
 -- ============================================================================
 local screenGui, shootBtn, revolverBtn, cooldownBarBg, cooldownBarFill
-local setCrosshairTransparency, setRevolverVisual, applyState
+local setCrosshairTransparency, setRevolverVisual, applyState, refreshStatusPills
 
 do
 	local D = CONFIG.DefaultSize
@@ -3380,7 +3408,22 @@ do
 	screenGui.IgnoreGuiInset = true
 	screenGui.DisplayOrder = 999
 	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	shotAdornmentParent = screenGui
+
+	local adornRoot = nil
+	local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
+	if okCg and cg then
+		adornRoot = cg
+	elseif playerGui then
+		adornRoot = playerGui
+	else
+		adornRoot = workspace
+	end
+	local oldAdorns = adornRoot:FindFirstChild("ArethusaAdornments")
+	if oldAdorns then oldAdorns:Destroy() end
+	local adornFolder = Instance.new("Folder")
+	adornFolder.Name = "ArethusaAdornments"
+	adornFolder.Parent = adornRoot
+	shotAdornmentParent = adornFolder
 
 	local function createCircleButtonShell(rootName)
 		local btnRoot = Instance.new("Frame")
@@ -3842,6 +3885,87 @@ do
 		toggleGunGrabLoop()
 		setRevolverVisual(gunGrabActive)
 	end)
+
+	do
+		local strip = Instance.new("Frame")
+		strip.Name = "StatusStrip"
+		strip.AnchorPoint = Vector2.new(0.5, 0)
+		strip.Position = UDim2.new(0.5, 0, 0, 10)
+		strip.Size = UDim2.fromOffset(336, 28)
+		strip.BackgroundTransparency = 1
+		strip.Parent = screenGui
+
+		local layout = Instance.new("UIListLayout")
+		layout.FillDirection = Enum.FillDirection.Horizontal
+		layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		layout.Padding = UDim.new(0, 6)
+		layout.Parent = strip
+
+		local function makePill(width)
+			local btn = Instance.new("TextButton")
+			btn.Size = UDim2.fromOffset(width, 26)
+			btn.BackgroundColor3 = CONFIG.IdleFillColor
+			btn.BackgroundTransparency = CONFIG.IdleFillTransparency
+			btn.Font = Enum.Font.GothamBold
+			btn.TextSize = 11
+			btn.TextColor3 = Color3.new(1, 1, 1)
+			btn.AutoButtonColor = false
+			btn.Parent = strip
+
+			local c = Instance.new("UICorner")
+			c.CornerRadius = UDim.new(1, 0)
+			c.Parent = btn
+
+			local s = Instance.new("UIStroke")
+			s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+			s.Thickness = 1.5
+			s.Color = CONFIG.IdleSpacerColor
+			s.Transparency = CONFIG.IdleSpacerTransparency
+			s.Parent = btn
+			return btn, s
+		end
+
+		local autoBtn, autoStroke = makePill(72)
+		local wbBtn, wbStroke = makePill(68)
+		local syncBtn, syncStroke = makePill(76)
+		local predBtn, predStroke = makePill(102)
+
+		local function stylePill(btn, stroke, text, active, activeCol)
+			btn.Text = text
+			btn.TextColor3 = active and activeCol or Color3.fromRGB(200, 200, 200)
+			stroke.Color = active and activeCol or CONFIG.IdleSpacerColor
+			stroke.Transparency = active and 0.25 or CONFIG.IdleSpacerTransparency
+		end
+
+		refreshStatusPills = function()
+			stylePill(autoBtn, autoStroke, "AUTO [T]", CONFIG.AutoShoot, CONFIG.PredReadyColor)
+			stylePill(wbBtn, wbStroke, "WB [V]", CONFIG.Wallbang, CONFIG.PredWallbangColor)
+			stylePill(syncBtn, syncStroke, "SYNC [U]", CONFIG.UnmissableSync, CONFIG.ShotLineColor)
+			stylePill(predBtn, predStroke, string.upper(Pred.getActiveMode()) .. " [P]", true, Color3.fromRGB(255, 255, 255))
+		end
+
+		autoBtn.MouseButton1Click:Connect(function()
+			CONFIG.AutoShoot = not CONFIG.AutoShoot
+			refreshStatusPills()
+			notify("AutoShoot", CONFIG.AutoShoot and "ON" or "OFF")
+		end)
+		wbBtn.MouseButton1Click:Connect(function()
+			CONFIG.Wallbang = not CONFIG.Wallbang
+			refreshStatusPills()
+			notify("Wallbang", CONFIG.Wallbang and "ON (bullets bypass walls)" or "OFF (clear LOS only)")
+		end)
+		syncBtn.MouseButton1Click:Connect(function()
+			CONFIG.UnmissableSync = not CONFIG.UnmissableSync
+			refreshStatusPills()
+			notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
+		end)
+		predBtn.MouseButton1Click:Connect(function()
+			Pred.cycleMode()
+			refreshStatusPills()
+		end)
+
+		refreshStatusPills()
+	end
 end
 
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
@@ -3859,14 +3983,18 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 		end)
 	elseif input.KeyCode == CONFIG.AutoShootToggleKey then
 		CONFIG.AutoShoot = not CONFIG.AutoShoot
+		if refreshStatusPills then refreshStatusPills() end
 		notify("AutoShoot", CONFIG.AutoShoot and "ON" or "OFF")
 	elseif input.KeyCode == CONFIG.WallbangToggleKey then
 		CONFIG.Wallbang = not CONFIG.Wallbang
+		if refreshStatusPills then refreshStatusPills() end
 		notify("Wallbang", CONFIG.Wallbang and "ON (bullets bypass walls)" or "OFF (clear LOS only)")
 	elseif input.KeyCode == CONFIG.PredictionCycleKey then
 		Pred.cycleMode()
+		if refreshStatusPills then refreshStatusPills() end
 	elseif input.KeyCode == CONFIG.UnmissableSyncKey then
 		CONFIG.UnmissableSync = not CONFIG.UnmissableSync
+		if refreshStatusPills then refreshStatusPills() end
 		notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
 	end
 end))
@@ -3934,6 +4062,10 @@ screenGui.Destroying:Connect(function()
 		clearPlayerConns(p)
 	end
 	cleanupGunAura()
+	if shotAdornmentParent and shotAdornmentParent.Parent then
+		shotAdornmentParent:Destroy()
+		shotAdornmentParent = nil
+	end
 	if predVisuals.dot then predVisuals.dot:Destroy() predVisuals.dot = nil end
 	if predVisuals.origin then predVisuals.origin:Destroy() predVisuals.origin = nil end
 	for char in pairs(espCache) do
