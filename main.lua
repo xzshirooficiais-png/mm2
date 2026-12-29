@@ -25,65 +25,65 @@ end
 
 local CONFIG = {
 	TargetWalkSpeed = 17,
-	GunAuraRadius = 7, -- 7-stud tight radius
+	GunAuraRadius = 7,
 
 	-- Coin Aura (optimized 7-stud loop-teleport collector)
-	CoinAura = true, -- toggleable anytime with CoinAuraKey
+	CoinAura = true,
 	CoinAuraKey = Enum.KeyCode.C,
-	CoinAuraRadius = 7, -- 7-stud tight radius
-	CoinAuraInterval = 0.05, -- 20 Hz throttle (zero lag)
+	CoinAuraRadius = 7,
+	CoinAuraInterval = 0.05,
 	CoinAuraColor = Color3.fromRGB(255, 205, 45),
 
 	-- Prediction Engine (8 MM2 Methods: IMM | Kalman | Parabolic | Strafe | Pursuit | Angular | Corner | Adaptive)
-	PredictionMode = "IMM", -- active method: "IMM", "Kalman", "Parabolic", "Strafe", "Pursuit", "Angular", "Corner", "Adaptive"
-	PredictionCycleKey = Enum.KeyCode.P, -- live hotkey to cycle through the 8 prediction methods
-	PredPingScale = 0.96, -- calibrated RTT scale for MM2 hitscan remotes
-	PredInterpDelay = 0.048, -- base Roblox replication/interpolation buffer (s)
-	PredJitterScale = 0.45, -- adaptive buffer expansion on ping spikes
-	PredMinLead = 0.035, -- minimum lead time (s)
-	PredMaxLead = 0.65, -- maximum lead time (s)
-	PredMaxSpeed = 26, -- horizontal speed cap (studs/s)
-	PredStrafeWindow = 0.44, -- sliding history window (s) for A/D reversal & harmonic analysis
-	PredImmEvalHorizon = 0.12, -- lookback validation horizon (s) for IMM Bayesian model weights
-	PredAngleSmart = true, -- auto-adjust lead, IMM prior & aim part based on shooter-murderer angle
-	AutoShootMinConfidence = 0.42, -- minimum stability confidence [0..1] for AutoShoot
-	EquipSyncDelay = 0.10, -- wait after equipping from backpack so server/handle pose syncs
+	PredictionMode = "IMM",
+	PredictionCycleKey = Enum.KeyCode.P,
+	PredPingScale = 0.96,
+	PredInterpDelay = 0.048,
+	PredJitterScale = 0.45,
+	PredMinLead = 0.035,
+	PredMaxLead = 0.65,
+	PredMaxSpeed = 26,
+	PredStrafeWindow = 0.44,
+	PredImmEvalHorizon = 0.12,
+	PredAngleSmart = true,
+	AutoShootMinConfidence = 0.42,
+	EquipSyncDelay = 0.10,
 	ShowPredictionDot = true,
 	ShowPredOnlyWithGun = false,
 
-	-- Unmissable Collinear Sync (eliminates sideways crossing error on CreateBeam/Shoot)
-	UnmissableSync = true, -- toggleable anytime with UnmissableSyncKey
+	-- Unmissable Collinear Sync
+	UnmissableSync = true,
 	UnmissableSyncKey = Enum.KeyCode.U,
-	UnmissableSyncDist = 9.5, -- safe collinear standoff distance (studs)
-	UnmissableSyncWait = 0.072, -- server CFrame sync wait (s)
+	UnmissableSyncDist = 9.5,
+	UnmissableSyncWait = 0.072,
 
 	-- Shot Tracer Line
 	ShowShotLine = true,
-	ShotLineDetailed = true, -- outer glow, traveling bolt, muzzle/impact rings & wallbang breach rings
-	ShotLineDuration = 0.70, -- seconds to fade out
-	ShotLineRadius = 0.06, -- cylinder radius (studs)
+	ShotLineDetailed = true,
+	ShotLineDuration = 0.70,
+	ShotLineRadius = 0.06,
 	ShotLineColor = Color3.fromRGB(0, 235, 255),
 	ShotWallbangColor = Color3.fromRGB(175, 110, 255),
 
-	-- Gun Wallbang (Shoot Through Walls)
-	Wallbang = true, -- toggleable anytime with WallbangToggleKey
-	WallbangAutoShoot = true, -- allow AutoShoot to wallbang when Wallbang is ON
-	WallbangBlinkPeek = true, -- safe corner/standoff peek sync for CreateBeam remotes
-	WallbangOriginPush = true, -- wall-exit origin spoofing for Shoot remotes
-	WallbangStandOffMin = 11, -- minimum safe standoff from Murderer on blink peek
-	WallbangStandOffMax = 19, -- maximum standoff ring radius on blink peek
-	WallbangPeekWait = 0.074, -- base replication sync time (s) for blink peek
+	-- Gun Wallbang
+	Wallbang = true,
+	WallbangAutoShoot = true,
+	WallbangBlinkPeek = true,
+	WallbangOriginPush = true,
+	WallbangStandOffMin = 11,
+	WallbangStandOffMax = 19,
+	WallbangPeekWait = 0.074,
 	WallbangToggleKey = Enum.KeyCode.V,
 
-	-- FPS Booster (reduces heavy effects without changing map look)
+	-- FPS Booster
 	FPSBooster = true,
 	DisableShadows = true,
 
 	-- Gun Reload & Controls
-	ReloadTime = 2.85, -- fallback MM2 gun reload time (s)
+	ReloadTime = 2.85,
 	ShootKey = Enum.KeyCode.Q,
 	AutoShootToggleKey = Enum.KeyCode.T,
-	AutoShoot = false, -- off on launch
+	AutoShoot = false,
 
 	-- Highlight & Role Colors
 	HighlightFillTransparency = 0.85,
@@ -113,7 +113,6 @@ local CONFIG = {
 	GunGrabActiveColor = Color3.fromRGB(255, 215, 0),
 }
 
--- Tear down previous Arethusa GUI/adornments first so old Destroying runs before new setup
 do
 	local roots = {}
 	local okHui, hui = pcall(function() return gethui() end)
@@ -130,7 +129,6 @@ do
 	end
 end
 
--- Clean stale world visuals & legacy player boxes on re-execute
 for _, name in ipairs({
 	"GunAuraLayingCylinder",
 	"ArethusaPredDot",
@@ -172,7 +170,6 @@ local function notify(title, text)
 	end)
 end
 
--- Pre-allocated constants & scratch tables to avoid per-frame GC allocations
 local VEC_DOWN_10 = Vector3.new(0, -10, 0)
 local VEC_DOWN_14 = Vector3.new(0, -14, 0)
 local VEC_DOWN_25 = Vector3.new(0, -25, 0)
@@ -419,7 +416,7 @@ local function localHasGun()
 end
 
 -- ============================================================================
--- 3. 8 MM2 PREDICTION METHODS + ANGLE-AWARE SOLVER + FIXED JUMP OFFSET & LOS
+-- 3. 8 MM2 PREDICTION METHODS + ANGLE-AWARE SOLVER + FIXED JUMP/FALL PHYSICS
 -- ============================================================================
 local Pred = {
 	AIM_PART_PRIORITY = {
@@ -3482,7 +3479,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		end
 
 		if CONFIG.ShotLineDetailed then
-			-- 1. Wide soft outer glow sleeve
 			local outerGlow = reg(Instance.new("CylinderHandleAdornment"))
 			outerGlow.Name = "ArethusaShotGlow"
 			outerGlow.Adornee = adornee
@@ -3497,7 +3493,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			TweenService:Create(outerGlow, fadeOut, { Transparency = 1, Radius = r * 0.35 }):Play()
 		end
 
-		-- 2. Main colored beam
 		local beamCyl = reg(Instance.new("CylinderHandleAdornment"))
 		beamCyl.Name = "ArethusaShotLine"
 		beamCyl.Adornee = adornee
@@ -3511,7 +3506,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		beamCyl.Parent = shotAdornmentParent
 		TweenService:Create(beamCyl, fadeOut, { Transparency = 1, Radius = 0.005 }):Play()
 
-		-- 3. Hot white inner core
 		local coreCyl = reg(Instance.new("CylinderHandleAdornment"))
 		coreCyl.Name = "ArethusaShotCore"
 		coreCyl.Adornee = adornee
@@ -3526,7 +3520,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		TweenService:Create(coreCyl, fadeOut, { Transparency = 1, Radius = 0.002 }):Play()
 
 		if CONFIG.ShotLineDetailed then
-			-- 4. High-velocity traveling projectile bolt along the tracer
 			local segLen = math.min(5.5, dist * 0.32)
 			local travelDist = math.max(0.1, dist - segLen)
 			local boltStart = startPos + dir * (segLen * 0.5)
@@ -3549,7 +3542,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 				Radius = r * 0.2,
 			}):Play()
 
-			-- 5. Muzzle flash + expanding muzzle ring
 			local muzzleFlash = reg(Instance.new("SphereHandleAdornment"))
 			muzzleFlash.Name = "ArethusaShotMuzzle"
 			muzzleFlash.Adornee = adornee
@@ -3576,7 +3568,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			muzzleRing.Parent = shotAdornmentParent
 			TweenService:Create(muzzleRing, ringOut, { Transparency = 1, Radius = 0.52, InnerRadius = 0.46 }):Play()
 
-			-- 6. Expanding impact shockwave ring
 			local impactRing = reg(Instance.new("CylinderHandleAdornment"))
 			impactRing.Name = "ArethusaShotImpactRing"
 			impactRing.Adornee = adornee
@@ -3591,7 +3582,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			impactRing.Parent = shotAdornmentParent
 			TweenService:Create(impactRing, ringOut, { Transparency = 1, Radius = 0.95, InnerRadius = 0.86 }):Play()
 
-			-- 7. Wallbang entry & exit breach rings on map geometry
 			if isWallbang then
 				local mParams = getMapParams()
 				local entryHit = workspace:Raycast(startPos, delta, mParams)
@@ -3630,7 +3620,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			end
 		end
 
-		-- 8. Impact core flash sphere
 		local impactSphere = reg(Instance.new("SphereHandleAdornment"))
 		impactSphere.Name = "ArethusaShotImpact"
 		impactSphere.Adornee = adornee
@@ -4295,7 +4284,6 @@ do
 	shootBtn = createCircleButtonShell("ButtonRoot")
 	revolverBtn = createCircleButtonShell("RevolverButtonRoot")
 
-	-- Upgraded Crosshair Icon (ring + cardinal blades + 45° tactical ticks + center dot + LOS state tint)
 	local crosshairRoot = Instance.new("Frame")
 	crosshairRoot.Name = "CrosshairIcon"
 	crosshairRoot.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -4374,7 +4362,6 @@ do
 		end
 	end
 
-	-- Upgraded Revolver Icon (seamless frame + top rib + cylinder flutes + curved grip + dropped-gun badge)
 	local revolverRoot = Instance.new("Frame")
 	revolverRoot.Name = "RevolverIcon"
 	revolverRoot.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -4384,7 +4371,6 @@ do
 	revolverRoot.Parent = revolverBtn.innerCircle
 
 	local revolverFillParts = {}
-	local revolverFluteParts = {}
 	local function makeRevPart(name, pos, size, radiusScale, rot, zIdx)
 		local part = Instance.new("Frame")
 		part.Name = name
@@ -4419,8 +4405,6 @@ do
 		local c = Instance.new("UICorner")
 		c.CornerRadius = UDim.new(1, 0)
 		c.Parent = part
-
-		table.insert(revolverFluteParts, part)
 		return part
 	end
 
@@ -4776,7 +4760,6 @@ do
 		setRevolverVisual(gunGrabActive)
 	end)
 
-	-- Top StatusStrip with crisp vector pill icons + AutomaticSize
 	do
 		local strip = Instance.new("Frame")
 		strip.Name = "StatusStrip"
@@ -4796,7 +4779,9 @@ do
 			strip.Position = UDim2.new(0.5, 0, 0, topY)
 			local cam = getCamera()
 			local vpX = cam and cam.ViewportSize.X or 1280
-			local needed = math.max(460, strip.AbsoluteSize.X + 20)
+			local curScale = math.max(0.1, stripScale.Scale)
+			local unscaledW = strip.AbsoluteSize.X / curScale
+			local needed = math.max(460, unscaledW + 20)
 			stripScale.Scale = (vpX > 0 and vpX < needed) and math.clamp((vpX - 16) / needed, 0.58, 1) or 1
 		end
 
@@ -4935,6 +4920,7 @@ do
 			lbl.BackgroundTransparency = 1
 			lbl.Font = Enum.Font.GothamBold
 			lbl.TextSize = 11
+			lbl.TextWrapped = false
 			lbl.TextColor3 = Color3.new(1, 1, 1)
 			lbl.LayoutOrder = 2
 			lbl.Parent = btn
@@ -5044,7 +5030,6 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 	end
 end))
 
--- Main Heartbeat loop: Prediction + Coin Aura + Loading Bar + ESP + AutoShoot
 local lastEspSync = 0
 local wasOnCooldown = false
 local lastGrabVisualState = false
