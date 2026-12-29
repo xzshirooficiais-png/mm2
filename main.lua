@@ -10,9 +10,18 @@ local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
+local GuiService = game:GetService("GuiService")
 
 local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local camera = workspace.CurrentCamera
+
+local function getCamera()
+	local cur = workspace.CurrentCamera
+	if cur and cur ~= camera then
+		camera = cur
+	end
+	return camera or cur
+end
 
 local CONFIG = {
 	TargetWalkSpeed = 17,
@@ -104,6 +113,23 @@ local CONFIG = {
 	GunGrabActiveColor = Color3.fromRGB(255, 215, 0),
 }
 
+-- Tear down previous Arethusa GUI/adornments first so old Destroying runs before new setup
+do
+	local roots = {}
+	local okHui, hui = pcall(function() return gethui() end)
+	if okHui and typeof(hui) == "Instance" then table.insert(roots, hui) end
+	local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and coreGui then table.insert(roots, coreGui) end
+	local pg = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if pg then table.insert(roots, pg) end
+	for _, root in ipairs(roots) do
+		for _, oldName in ipairs({ CONFIG.GuiName, "ArethusaAdornments" }) do
+			local old = root:FindFirstChild(oldName)
+			if old then pcall(function() old:Destroy() end) end
+		end
+	end
+end
+
 -- Clean stale world visuals & legacy player boxes on re-execute
 for _, name in ipairs({
 	"GunAuraLayingCylinder",
@@ -167,6 +193,7 @@ local cooldownTotal = CONFIG.ReloadTime
 local filterDirty = true
 local shotAdornmentParent = nil
 local shotAdornmentAnchor = nil
+local peekShooterPosOverride = nil
 
 local localState = {
 	char = nil,
@@ -623,9 +650,10 @@ local function getShooterOriginsFast(includeFutureSelf)
 		n = n + 1
 		originsScratch[n] = ls.hrp.Position
 	end
-	if n == 0 and camera then
+	local cam = getCamera()
+	if n == 0 and cam then
 		n = n + 1
-		originsScratch[n] = camera.CFrame.Position
+		originsScratch[n] = cam.CFrame.Position
 	end
 
 	if includeFutureSelf and ls.hrp and ls.hrp.Parent and n > 0 then
@@ -846,7 +874,7 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 			local pt = part.Position + delta
 			if isClearFromOrigin(origins[1], pt, params) then
 				if (not checkSecond) or isClearFromOrigin(origins[2], pt, params) then
-					if not isLineBlockedByInnocent(origins[1], pt) then
+					if not isLineBlockedByInnocent(origins[1], pt) and ((not checkSecond) or not isLineBlockedByInnocent(origins[2], pt)) then
 						return pt, partName, part, true, false
 					else
 						sawInnocentBlock = true
@@ -867,10 +895,12 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 					local off = (i == 1 and rx) or (i == 2 and -rx) or (i == 3 and ry) or -ry
 					local pt = center + off
 					if isClearFromOrigin(origins[1], pt, params) then
-						if not isLineBlockedByInnocent(origins[1], pt) then
-							return pt, partName, part, true, false
-						else
-							sawInnocentBlock = true
+						if (not checkSecond) or isClearFromOrigin(origins[2], pt, params) then
+							if not isLineBlockedByInnocent(origins[1], pt) and ((not checkSecond) or not isLineBlockedByInnocent(origins[2], pt)) then
+								return pt, partName, part, true, false
+							else
+								sawInnocentBlock = true
+							end
 						end
 					end
 				end
@@ -897,7 +927,10 @@ function Pred.resetTracker(p, char, hrp, hum, pos)
 	tracker.lastSnapshotTime = now
 	tracker.standingOffset = standOff
 	tracker.walkCap = hum and math.clamp(hum.WalkSpeed + 1.5, 16, CONFIG.PredMaxSpeed) or 18.5
+	tracker.isAirborne = false
+	tracker.isClimbingOrSwim = false
 	tracker.isStopped = false
+	tracker.frameCount = 0
 	tracker.predPos = pos
 	tracker.aimPos = pos
 	tracker.aimPart = "UpperTorso"
@@ -982,36 +1015,49 @@ function Pred.stepHorizontalWithWallSlide(startPos, dispXZ, mParams, subSteps)
 		end
 
 		if hit then
-			local hitDist = (Vector3.new(hit.Position.X, 0, hit.Position.Z) - Vector3.new(curPos.X, 0, curPos.Z)).Magnitude
-			local nFlat, nMag = Pred.safeUnitXZ(hit.Normal)
-			local safeStop = math.max(0, hitDist - 1.02)
-			local stepDir = stepVec / remLen
-			local slidPos = Vector3.new(
-				curPos.X + stepDir.X * safeStop + nFlat.X * 0.05,
-				curPos.Y,
-				curPos.Z + stepDir.Z * safeStop + nFlat.Z * 0.05
-			)
+			local handledSlope = false
+			if hit.Normal.Y >= 0.50 then
+				local headClear = workspace:Raycast(curPos + Vector3.new(0, 2.2, 0), stepVec, mParams)
+				if not headClear or headClear.Normal.Y >= 0.50 then
+					local climbY = math.max(curPos.Y, hit.Position.Y + tracker.standingOffset)
+					curPos = Vector3.new(curPos.X + stepVec.X, climbY, curPos.Z + stepVec.Z)
+					handledSlope = true
+				else
+					hit = headClear
+				end
+			end
+			if not handledSlope then
+				local hitDist = (Vector3.new(hit.Position.X, 0, hit.Position.Z) - Vector3.new(curPos.X, 0, curPos.Z)).Magnitude
+				local nFlat, nMag = Pred.safeUnitXZ(hit.Normal)
+				local safeStop = math.max(0, hitDist - 1.02)
+				local stepDir = stepVec / remLen
+				local slidPos = Vector3.new(
+					curPos.X + stepDir.X * safeStop + nFlat.X * 0.05,
+					curPos.Y,
+					curPos.Z + stepDir.Z * safeStop + nFlat.Z * 0.05
+				)
 
-			local leftover = math.max(0, remLen - safeStop)
-			if nMag > 0.05 and leftover > 0.04 then
-				local remVec = stepDir * leftover
-				local slideVec = remVec - nFlat * remVec:Dot(nFlat)
-				local slideLen = slideVec.Magnitude
-				if slideLen > 0.03 then
-					local slideRay = slideVec * 0.92
-					local hit2 = workspace:Raycast(slidPos, slideRay, mParams)
-					if hit2 then
-						local d2 = math.max(0, (Vector3.new(hit2.Position.X, 0, hit2.Position.Z) - Vector3.new(slidPos.X, 0, slidPos.Z)).Magnitude - 1.02)
-						local slideU = slideVec / slideLen
-						curPos = Vector3.new(slidPos.X + slideU.X * d2, curPos.Y, slidPos.Z + slideU.Z * d2)
+				local leftover = math.max(0, remLen - safeStop)
+				if nMag > 0.05 and leftover > 0.04 then
+					local remVec = stepDir * leftover
+					local slideVec = remVec - nFlat * remVec:Dot(nFlat)
+					local slideLen = slideVec.Magnitude
+					if slideLen > 0.03 then
+						local slideRay = slideVec * 0.92
+						local hit2 = workspace:Raycast(slidPos, slideRay, mParams)
+						if hit2 then
+							local d2 = math.max(0, (Vector3.new(hit2.Position.X, 0, hit2.Position.Z) - Vector3.new(slidPos.X, 0, slidPos.Z)).Magnitude - 1.02)
+							local slideU = slideVec / slideLen
+							curPos = Vector3.new(slidPos.X + slideU.X * d2, curPos.Y, slidPos.Z + slideU.Z * d2)
+						else
+							curPos = Vector3.new(slidPos.X + slideRay.X, curPos.Y, slidPos.Z + slideRay.Z)
+						end
 					else
-						curPos = Vector3.new(slidPos.X + slideRay.X, curPos.Y, slidPos.Z + slideRay.Z)
+						curPos = slidPos
 					end
 				else
 					curPos = slidPos
 				end
-			else
-				curPos = slidPos
 			end
 		else
 			curPos = Vector3.new(curPos.X + stepVec.X, curPos.Y, curPos.Z + stepVec.Z)
@@ -1031,8 +1077,12 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 
 	if tracker.isAirborne then
 		local maxUpVel = 64
-		if tracker.hum and tracker.hum.JumpPower then
-			maxUpVel = math.max(60, tracker.hum.JumpPower + 10)
+		if tracker.hum then
+			if tracker.hum.UseJumpPower then
+				maxUpVel = math.max(60, tracker.hum.JumpPower + 10)
+			else
+				maxUpVel = math.max(60, math.sqrt(2 * g * tracker.hum.JumpHeight) + 10)
+			end
 		end
 		local effVelY = math.clamp(velY, -160, maxUpVel)
 		local y = startPos.Y + effVelY * t - 0.5 * g * t * t
@@ -1072,12 +1122,22 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 		if floorHit then
 			local groundY = floorHit.Position.Y + stand
 			local dh = startPos.Y - groundY
-			if dh <= 0.05 and effVelY <= 0 then
-				y = groundY
-			else
-				local tLand = (effVelY + math.sqrt(math.max(0, effVelY * effVelY + 2 * g * dh))) / g
-				if t >= tLand or y < groundY then
+			if dh >= -0.05 then
+				if dh <= 0.05 and effVelY <= 0 then
 					y = groundY
+				else
+					local tLand = (effVelY + math.sqrt(math.max(0, effVelY * effVelY + 2 * g * dh))) / g
+					if t >= tLand or y < groundY then
+						y = groundY
+					end
+				end
+			elseif effVelY > 0 then
+				local disc = effVelY * effVelY + 2 * g * dh
+				if disc >= 0 then
+					local tLand = (effVelY + math.sqrt(disc)) / g
+					if t >= tLand then
+						y = groundY
+					end
 				end
 			end
 		end
@@ -2174,7 +2234,7 @@ function Pred.update(dt)
 	end
 
 	local myHRP = ensureLocalState().hrp
-	local shooterPos = myHRP and myHRP.Position or nil
+	local shooterPos = peekShooterPosOverride or (myHRP and myHRP.Position or nil)
 
 	Pred.updateKalman(pos, rawVelXZ, rawVel.Y, safeDt, isPacketStall, murdHum)
 	Pred.updateParabolic(murdHum, rawVel)
@@ -2194,8 +2254,10 @@ function Pred.update(dt)
 	tracker.lastPos = pos
 
 	local hasGunNow = localHasGun()
-	local doFullSweep = hasGunNow and CONFIG.AutoShoot and ((tracker.frameCount % 4) == 0)
-	Pred.solveFinalAim(0, doFullSweep, false)
+	if not peekShooterPosOverride then
+		local doFullSweep = hasGunNow and CONFIG.AutoShoot and ((tracker.frameCount % 4) == 0)
+		Pred.solveFinalAim(0, doFullSweep, false)
+	end
 
 	local shouldShow = CONFIG.ShowPredictionDot and (not CONFIG.ShowPredOnlyWithGun or hasGunNow)
 	if shouldShow then
@@ -2510,25 +2572,48 @@ local function hookBackpack(p, bp)
 	end))
 end
 
-local function hookPlayer(p)
-	clearPlayerConns(p)
-	playerCharConns[p] = {}
-	addPlayerConn(p, p.CharacterAdded:Connect(function(char)
-		clearPlayerCharConns(p)
-		filterDirty = true
-		local cList = playerCharConns[p]
-		if cList then
-			table.insert(cList, char.ChildAdded:Connect(function(c)
-				if c:IsA("Tool") then
-					rolesDirty = true
-				end
+local function hookPlayerCharacter(p, char)
+	clearPlayerCharConns(p)
+	filterDirty = true
+	local cList = playerCharConns[p]
+	if cList and char then
+		table.insert(cList, char.ChildAdded:Connect(function(c)
+			if c:IsA("Tool") then
+				rolesDirty = true
+			end
+		end))
+		table.insert(cList, char.ChildRemoved:Connect(function(c)
+			if c:IsA("Tool") then
+				rolesDirty = true
+			end
+		end))
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			table.insert(cList, hum.Died:Connect(function()
+				filterDirty = true
+				rolesDirty = true
 			end))
-			table.insert(cList, char.ChildRemoved:Connect(function(c)
-				if c:IsA("Tool") then
-					rolesDirty = true
+		else
+			table.insert(cList, char.ChildAdded:Connect(function(c)
+				if c:IsA("Humanoid") then
+					table.insert(cList, c.Died:Connect(function()
+						filterDirty = true
+						rolesDirty = true
+					end))
 				end
 			end))
 		end
+	end
+end
+
+local function hookPlayer(p)
+	clearPlayerConns(p)
+	playerCharConns[p] = {}
+	if p.Character then
+		hookPlayerCharacter(p, p.Character)
+	end
+	addPlayerConn(p, p.CharacterAdded:Connect(function(char)
+		hookPlayerCharacter(p, char)
 		task.wait(0.2)
 		if scriptActive and p.Parent then
 			filterDirty = true
@@ -2818,6 +2903,11 @@ local function setupGunAura(gunDrop)
 			tl.Text = string.format("GUN DROP · %dm", roundedDist)
 		end
 
+		if isMurdererPlayer(localPlayer) then
+			gunGrabActive = false
+			return
+		end
+
 		local now = os.clock()
 		if gunGrabActive then
 			if (now - lastPullAt) >= 0.05 then
@@ -2842,6 +2932,12 @@ local function setupGunAura(gunDrop)
 end
 
 local function toggleGunGrabLoop()
+	if isMurdererPlayer(localPlayer) then
+		gunGrabActive = false
+		notify("Gun Grab", "Murderer cannot pick up the gun!")
+		return
+	end
+
 	if localHasGun() then
 		gunGrabActive = false
 		notify("Gun Grab", "You already have the gun!")
@@ -2878,7 +2974,21 @@ local coinContainerConns = {}
 local lastCoinTick = 0
 local coinAuraRadSq = CONFIG.CoinAuraRadius * CONFIG.CoinAuraRadius
 
-local function untrackCoin(part)
+local function resolveCoinPart(inst)
+	if inst:IsA("BasePart") then
+		return inst
+	end
+	if inst:IsA("Model") then
+		return inst:FindFirstChild("MainCoin")
+			or inst.PrimaryPart
+			or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function untrackCoin(inst)
+	local part = (inst and coinIndex[inst]) and inst or (inst and resolveCoinPart(inst) or nil)
+	if not part then return end
 	local idx = coinIndex[part]
 	if idx then
 		local last = coinList[#coinList]
@@ -2891,18 +3001,6 @@ local function untrackCoin(part)
 	end
 	coinHomeCF[part] = nil
 	coinTouchCache[part] = nil
-end
-
-local function resolveCoinPart(inst)
-	if inst:IsA("BasePart") then
-		return inst
-	end
-	if inst:IsA("Model") then
-		return inst:FindFirstChild("MainCoin")
-			or inst.PrimaryPart
-			or inst:FindFirstChildWhichIsA("BasePart", true)
-	end
-	return nil
 end
 
 local function trackCoin(inst)
@@ -2943,7 +3041,7 @@ local function hookCoinContainer(container)
 		if child:IsA("BasePart") then
 			untrackCoin(child)
 		elseif child:IsA("Model") then
-			for _, sub in ipairs(child:GetChildren()) do
+			for _, sub in ipairs(child:GetDescendants()) do
 				if coinIndex[sub] then
 					untrackCoin(sub)
 				end
@@ -3046,7 +3144,13 @@ pcall(function()
 		trackCoin(tagged)
 	end
 	table.insert(connections, CollectionService:GetInstanceAddedSignal("ServerCoinPart"):Connect(function(inst)
-		if scriptActive then trackCoin(inst) end
+		if not scriptActive then return end
+		trackCoin(inst)
+		if inst:IsA("Model") and not resolveCoinPart(inst) then
+			task.defer(function()
+				if scriptActive and inst.Parent then trackCoin(inst) end
+			end)
+		end
 	end))
 	table.insert(connections, CollectionService:GetInstanceRemovedSignal("ServerCoinPart"):Connect(untrackCoin))
 end)
@@ -3061,6 +3165,11 @@ table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 		return
 	elseif name == "Coin_Server" then
 		trackCoin(desc)
+		if desc:IsA("Model") and not resolveCoinPart(desc) then
+			task.defer(function()
+				if scriptActive and desc.Parent then trackCoin(desc) end
+			end)
+		end
 		return
 	elseif name == "Trap" then
 		task.defer(function()
@@ -3087,6 +3196,8 @@ table.insert(connections, workspace.DescendantRemoving:Connect(function(desc)
 	if desc == activeGunDrop then
 		cleanupGunAura()
 	elseif coinIndex[desc] then
+		untrackCoin(desc)
+	elseif desc.Name == "Coin_Server" and desc:IsA("Model") then
 		untrackCoin(desc)
 	end
 end))
@@ -3521,6 +3632,21 @@ local function isValidPeekCandidate(cand, targetPos, mParams, lParams)
 		and not isLineBlockedByInnocent(cand, targetPos)
 end
 
+local function safeLookAtFlat(cand, targetPos, fallbackCF)
+	local flatTarget = Vector3.new(targetPos.X, cand.Y, targetPos.Z)
+	local delta = flatTarget - cand
+	if (delta.X * delta.X + delta.Z * delta.Z) > 0.01 then
+		return CFrame.lookAt(cand, flatTarget)
+	end
+	if (targetPos - cand).Magnitude > 0.1 then
+		local dir = (targetPos - cand).Unit
+		if math.abs(dir.Y) < 0.99 then
+			return CFrame.lookAt(cand, targetPos)
+		end
+	end
+	return fallbackCF and (fallbackCF.Rotation + cand) or CFrame.new(cand)
+end
+
 local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParams, lParams, allowLocalStep, allowRingPeek)
 	local myPos = myHRP.Position
 
@@ -3536,7 +3662,7 @@ local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParam
 						targetPos.Z + velDir.Z * (sign * dist)
 					)
 					if isValidPeekCandidate(cand, targetPos, mParams, lParams) then
-						return CFrame.lookAt(cand, Vector3.new(targetPos.X, cand.Y, targetPos.Z))
+						return safeLookAtFlat(cand, targetPos, myHRP.CFrame)
 					end
 				end
 			end
@@ -3562,7 +3688,7 @@ local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParam
 				and isClearFromOrigin(cand, targetPos, lParams)
 				and not isLineBlockedByInnocent(cand, targetPos)
 			then
-				return CFrame.lookAt(cand, Vector3.new(targetPos.X, cand.Y, targetPos.Z))
+				return safeLookAtFlat(cand, targetPos, myHRP.CFrame)
 			end
 		end
 	end
@@ -3586,7 +3712,7 @@ local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParam
 					targetPos.Z + sinA * radius
 				)
 				if isValidPeekCandidate(cand, targetPos, mParams, lParams) then
-					local cf = CFrame.lookAt(cand, Vector3.new(targetPos.X, cand.Y, targetPos.Z))
+					local cf = safeLookAtFlat(cand, targetPos, myHRP.CFrame)
 					local dirFromMurd = Vector3.new(cosA, 0, sinA)
 					if murdLookFlat.Magnitude < 0.5 or dirFromMurd:Dot(murdLookFlat) <= -0.15 then
 						backCand = cf
@@ -3644,7 +3770,7 @@ local function shootMurderer(silentNoNotify)
 		end
 
 		localState.dirty = true
-		Pred.solveFinalAim(0, true, false)
+		Pred.solveFinalAim(0, true, true)
 
 		local murdChar = murd.Character
 		local murdHRP = murdChar and (murdChar:FindFirstChild("HumanoidRootPart") or murdChar:FindFirstChild("UpperTorso"))
@@ -3653,6 +3779,8 @@ local function shootMurderer(silentNoNotify)
 		local targetPos = tracker.aimPos or murdHRP.Position
 		local origins = getShooterOriginsFast(true)
 		local originPos = origins[1] or myHRP.Position
+		local gunHandle = gun:FindFirstChild("Handle")
+		local muzzlePos = (gunHandle and gunHandle.Position) or myHRP.Position
 		local reloadSec = getGunReloadTime(gun) + ((tracker.smoothPing > 0.18) and 0.06 or 0)
 		local didWallbang = false
 
@@ -3661,7 +3789,7 @@ local function shootMurderer(silentNoNotify)
 			local velDir, velSpd = Pred.safeUnitXZ(tracker.parabolic.velXZ)
 			if CONFIG.UnmissableSync and velSpd > 1.2 and (tracker.hasLOS or CONFIG.Wallbang) then
 				local candOrigin = targetPos - velDir * 4.5
-				if isClearFromOrigin(candOrigin, targetPos, getLosParams()) and not isLineBlockedByInnocent(candOrigin, targetPos) then
+				if isClearFromOrigin(candOrigin, targetPos, getLosParams()) and isClearFromOrigin(targetPos, candOrigin, getMapParams()) and not isLineBlockedByInnocent(candOrigin, targetPos) then
 					fireOrigin = candOrigin
 					didWallbang = not tracker.hasLOS
 				elseif not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
@@ -3675,7 +3803,7 @@ local function shootMurderer(silentNoNotify)
 			cooldownTotal = reloadSec
 			cooldownEnd = os.clock() + reloadSec
 			fireGunRemoteAsync("Shoot", gunRemote, fireOrigin, targetPos)
-			spawnShotLine(originPos, targetPos, didWallbang)
+			spawnShotLine(muzzlePos, targetPos, didWallbang)
 			if not silentNoNotify then
 				local modeTag = didWallbang and " [WALLBANG]" or ""
 				notify("Shoot", string.format("Fired at %s (%s · %dms)%s", murd.DisplayName, tracker.aimPart, math.round(tracker.effectiveLead * 1000), modeTag))
@@ -3684,11 +3812,11 @@ local function shootMurderer(silentNoNotify)
 			local murdDist = (targetPos - originPos).Magnitude
 			local murdSpd = tracker.parabolic.velXZ.Magnitude
 			local needsWallbang = (not tracker.hasLOS) and CONFIG.Wallbang
-			local needsUnmissable = CONFIG.UnmissableSync and (tracker.hasLOS or CONFIG.Wallbang) and (murdDist > 11.5 or murdSpd > 4.0 or tracker.isAirborne)
+			local needsUnmissable = CONFIG.UnmissableSync and tracker.hasLOS and (murdDist > 11.5 or murdSpd > 4.0 or tracker.isAirborne)
 
 			local peekCF = nil
-			if needsWallbang or needsUnmissable then
-				local allowRing = (needsWallbang and CONFIG.WallbangBlinkPeek) or (needsUnmissable and (tracker.hasLOS or CONFIG.Wallbang))
+			if (needsWallbang and CONFIG.WallbangBlinkPeek) or needsUnmissable then
+				local allowRing = (needsWallbang and CONFIG.WallbangBlinkPeek) or ((not needsWallbang) and needsUnmissable)
 				peekCF = findCollinearPeekCFrame(
 					myHRP,
 					murdHRP.CFrame.LookVector,
@@ -3699,7 +3827,15 @@ local function shootMurderer(silentNoNotify)
 					not needsWallbang,
 					allowRing
 				)
-				if not peekCF and needsWallbang and silentNoNotify then
+				if not peekCF and needsWallbang then
+					lastFailedAutoPeek = os.clock()
+					if not silentNoNotify then
+						notify("Shoot", "No clear wallbang peek angle!")
+					end
+					return
+				end
+			elseif needsWallbang and not CONFIG.WallbangBlinkPeek then
+				if silentNoNotify then
 					lastFailedAutoPeek = os.clock()
 					return
 				end
@@ -3732,13 +3868,15 @@ local function shootMurderer(silentNoNotify)
 
 				local baseSync = needsWallbang and CONFIG.WallbangPeekWait or CONFIG.UnmissableSyncWait
 				local peekSync = math.clamp(math.max(baseSync, tracker.smoothPing * 0.35 + 0.045) + tracker.pingJitter * 0.35, 0.065, 0.175)
+				peekShooterPosOverride = savedCF.Position
 				local okPeek, peekErr = pcall(function()
 					myHRP.AssemblyLinearVelocity = Vector3.zero
 					myHRP.CFrame = peekCF
 					task.wait(peekSync)
 
 					if not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then return end
-					local estHandlePos = (peekCF * CFrame.new(1.25, 0.45, -0.6)).Position
+					local actualHandle = gun and gun:FindFirstChild("Handle")
+					local estHandlePos = (actualHandle and actualHandle.Position) or (peekCF * CFrame.new(1.25, 0.45, -0.6)).Position
 					Pred.solveFinalAim(0, true, true, { estHandlePos, peekCF.Position })
 					local freshTarget = tracker.aimPos or targetPos
 					local losOk = tracker.hasLOS or (not silentNoNotify)
@@ -3755,6 +3893,7 @@ local function shootMurderer(silentNoNotify)
 					end
 				end)
 
+				peekShooterPosOverride = nil
 				holding = false
 				holdConn:Disconnect()
 				if myHum and myHum.Parent then
@@ -3776,7 +3915,7 @@ local function shootMurderer(silentNoNotify)
 			end
 
 			if didFire then
-				spawnShotLine(originPos, shotVisualTarget, didWallbang)
+				spawnShotLine(muzzlePos, shotVisualTarget, didWallbang)
 				if not silentNoNotify then
 					local modeTag = didWallbang and " [WALLBANG]" or (peekCF and " [SYNC]" or "")
 					notify("Shoot", string.format("Fired at %s (%s · %dms)%s", murd.DisplayName, tracker.aimPart, math.round(tracker.effectiveLead * 1000), modeTag))
@@ -3799,7 +3938,8 @@ local setCrosshairTransparency, setRevolverVisual, applyState, refreshStatusPill
 
 do
 	local D = CONFIG.DefaultSize
-	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui") or localPlayer:WaitForChild("PlayerGui", 10)
+	local syncStripLayout = nil
 	local touchGui = playerGui and playerGui:FindFirstChild("TouchGui")
 	local controlFrame = touchGui and touchGui:FindFirstChild("TouchControlFrame")
 	local jumpBtn = controlFrame and controlFrame:FindFirstChild("JumpButton")
@@ -4215,18 +4355,46 @@ do
 		end
 
 		syncCrosshairAndIcons()
+		if syncStripLayout then syncStripLayout() end
 	end
 
 	syncLayout()
+	local function hookTouchGui(tGui)
+		if not tGui then return end
+		table.insert(connections, tGui.DescendantAdded:Connect(function(d)
+			if scriptActive and d.Name == "JumpButton" then
+				syncLayout()
+			end
+		end))
+	end
 	if playerGui then
+		hookTouchGui(playerGui:FindFirstChild("TouchGui"))
 		table.insert(connections, playerGui.ChildAdded:Connect(function(c)
 			if c.Name == "TouchGui" then
+				hookTouchGui(c)
 				task.wait(0.1)
 				if scriptActive then syncLayout() end
 			end
 		end))
 	end
-	table.insert(connections, camera:GetPropertyChangedSignal("ViewportSize"):Connect(syncLayout))
+	local camViewportConn = nil
+	local function bindCameraViewport()
+		if camViewportConn then
+			camViewportConn:Disconnect()
+			camViewportConn = nil
+		end
+		local cam = getCamera()
+		if cam then
+			camViewportConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(syncLayout)
+			table.insert(connections, camViewportConn)
+		end
+	end
+	bindCameraViewport()
+	table.insert(connections, workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+		camera = workspace.CurrentCamera
+		bindCameraViewport()
+		syncLayout()
+	end))
 
 	task.spawn(function()
 		task.wait(0.2)
@@ -4307,6 +4475,19 @@ do
 		strip.Size = UDim2.fromOffset(414, 28)
 		strip.BackgroundTransparency = 1
 		strip.Parent = screenGui
+
+		local stripScale = Instance.new("UIScale")
+		stripScale.Parent = strip
+
+		syncStripLayout = function()
+			local insetTop = GuiService:GetGuiInset()
+			local topY = math.max(10, insetTop.Y + 4)
+			strip.Position = UDim2.new(0.5, 0, 0, topY)
+			local cam = getCamera()
+			local vpX = cam and cam.ViewportSize.X or 1280
+			stripScale.Scale = (vpX > 0 and vpX < 440) and math.clamp((vpX - 16) / 420, 0.62, 1) or 1
+		end
+		syncStripLayout()
 
 		local layout = Instance.new("UIListLayout")
 		layout.FillDirection = Enum.FillDirection.Horizontal
@@ -4395,11 +4576,10 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 	if gameProcessed then return end
 	if input.KeyCode == CONFIG.ShootKey then
 		applyState(shootBtn, true, false)
-		task.spawn(function()
-			if os.clock() >= cooldownEnd then
-				shootMurderer(false)
-			end
-			task.wait(0.08)
+		if os.clock() >= cooldownEnd then
+			task.spawn(shootMurderer, false)
+		end
+		task.delay(0.08, function()
 			if scriptActive and not shootBtn.activeInput then
 				applyState(shootBtn, false, false)
 			end
