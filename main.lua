@@ -48,7 +48,8 @@ local CONFIG = {
 	PredAngleSmart = true, -- auto-adjust IMM prior & aim part based on shooter-murderer angle
 	PredShooterJumpComp = true, -- predict local jump/fall origin for LOS verification
 	PredShooterJumpBias = 0, -- keep aim dead-center on torso hitbox (no upward overshoot)
-	PredShooterFallOriginScale = 0.55, -- uplink vertical velocity scale for local jump/fall origin
+	PredShooterFallOriginScale = 0.85, -- uplink vertical velocity scale for local jump/fall origin
+	DisableInLobby = true, -- pause ESP, prediction, speed, coin/gun aura & shooting while in lobby
 	AutoShootMinConfidence = 0.48, -- minimum stability confidence [0..1] for AutoShoot
 	EquipSyncDelay = 0.10, -- wait after equipping from backpack so server/handle pose syncs
 	ShowPredictionDot = true,
@@ -88,9 +89,14 @@ local CONFIG = {
 	AutoShootToggleKey = Enum.KeyCode.T,
 	AutoShoot = false, -- off on launch
 
-	-- Highlight & Role Colors
-	HighlightFillTransparency = 0.85,
-	HighlightOutlineTransparency = 0.50,
+	-- Dot ESP & Role Colors
+	EspDotScale = 0.20, -- world-space scale factor (decal-like distance scaling)
+	EspDotMinPx = 8, -- minimum screen pixel size at long range
+	EspDotOffsetY = 2.2, -- height above Head (studs)
+	MurdererColor = Color3.fromRGB(255, 35, 35),
+	SheriffColor = Color3.fromRGB(0, 165, 255),
+	InnocentColor = Color3.fromRGB(50, 255, 70),
+	TrapDotColor = Color3.fromRGB(255, 130, 0),
 	HeroColor = Color3.fromRGB(185, 95, 255),
 	PredReadyColor = Color3.fromRGB(0, 230, 170),
 	PredWallbangColor = Color3.fromRGB(165, 110, 255),
@@ -157,9 +163,9 @@ for _, inst in ipairs(workspace:GetChildren()) do
 end
 for _, p in ipairs(Players:GetPlayers()) do
 	if p.Character then
-		local oldBox = p.Character:FindFirstChild("ArethusaBox")
-		if oldBox then
-			oldBox:Destroy()
+		for _, oldName in ipairs({"ArethusaBox", "ArethusaHL", "ArethusaTag", "ArethusaDot"}) do
+			local oldObj = p.Character:FindFirstChild(oldName)
+			if oldObj then oldObj:Destroy() end
 		end
 	end
 end
@@ -198,6 +204,17 @@ local filterDirty = true
 local shotAdornmentParent = nil
 local shotAdornmentAnchor = nil
 local peekShooterPosOverride = nil
+local innocentCount = 0
+local lastPursuitUpdate = 0
+local predStepAccum = 0
+local wasInLobby = false
+local SKIP_FX_CLASS = {
+	ParticleEmitter = true,
+	Trail = true,
+	Smoke = true,
+	Fire = true,
+	Sparkles = true,
+}
 
 local localState = {
 	char = nil,
@@ -285,14 +302,18 @@ local function ensureLocalState()
 	return localState
 end
 
+local isLocalInLobby
+
 local function enforceSpeed(char)
 	filterDirty = true
 	localState.dirty = true
 	local hum = char:WaitForChild("Humanoid", 5)
 	if hum and scriptActive and char == localPlayer.Character then
-		hum.WalkSpeed = CONFIG.TargetWalkSpeed
+		if not (isLocalInLobby and isLocalInLobby()) then
+			hum.WalkSpeed = CONFIG.TargetWalkSpeed
+		end
 		table.insert(localCharConns, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-			if scriptActive and hum.WalkSpeed ~= CONFIG.TargetWalkSpeed then
+			if scriptActive and not (isLocalInLobby and isLocalInLobby()) and hum.WalkSpeed ~= CONFIG.TargetWalkSpeed then
 				hum.WalkSpeed = CONFIG.TargetWalkSpeed
 			end
 		end))
@@ -414,6 +435,109 @@ local function localHasGun()
 	return ensureLocalState().hasGun
 end
 
+local lobbyBoundsCache = {
+	model = nil,
+	minX = 0, maxX = 0,
+	minY = 0, maxY = 0,
+	minZ = 0, maxZ = 0,
+	valid = false,
+}
+
+local function refreshLobbyBounds()
+	local lobby = workspace:FindFirstChild("Lobby")
+	if not lobby then
+		lobbyBoundsCache.model = nil
+		lobbyBoundsCache.valid = false
+		return
+	end
+	if lobbyBoundsCache.model == lobby and lobbyBoundsCache.valid then
+		return
+	end
+
+	lobbyBoundsCache.model = lobby
+	lobbyBoundsCache.valid = false
+
+	local minX, minY, minZ = math.huge, math.huge, math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+	local count = 0
+
+	local spawns = lobby:FindFirstChild("Spawns")
+	local candidates = spawns and spawns:GetDescendants() or lobby:GetDescendants()
+	for _, obj in ipairs(candidates) do
+		if obj:IsA("BasePart") and (spawns or obj:IsA("SpawnLocation") or obj.Size.Magnitude < 220) then
+			local p = obj.Position
+			local half = obj.Size * 0.5
+			if p.X - half.X < minX then minX = p.X - half.X end
+			if p.Y - half.Y < minY then minY = p.Y - half.Y end
+			if p.Z - half.Z < minZ then minZ = p.Z - half.Z end
+			if p.X + half.X > maxX then maxX = p.X + half.X end
+			if p.Y + half.Y > maxY then maxY = p.Y + half.Y end
+			if p.Z + half.Z > maxZ then maxZ = p.Z + half.Z end
+			count = count + 1
+		end
+	end
+
+	if count > 0 then
+		local padXZ = spawns and 85 or 24
+		lobbyBoundsCache.minX = minX - padXZ
+		lobbyBoundsCache.maxX = maxX + padXZ
+		lobbyBoundsCache.minY = minY - 15
+		lobbyBoundsCache.maxY = maxY + 55
+		lobbyBoundsCache.minZ = minZ - padXZ
+		lobbyBoundsCache.maxZ = maxZ + padXZ
+		lobbyBoundsCache.valid = true
+	end
+end
+
+local function isPointInLobby(pos)
+	if not pos then return false end
+	refreshLobbyBounds()
+	if not lobbyBoundsCache.valid then
+		return false
+	end
+	return pos.X >= lobbyBoundsCache.minX and pos.X <= lobbyBoundsCache.maxX
+		and pos.Y >= lobbyBoundsCache.minY and pos.Y <= lobbyBoundsCache.maxY
+		and pos.Z >= lobbyBoundsCache.minZ and pos.Z <= lobbyBoundsCache.maxZ
+end
+
+local function isPlayerInLobby(p, murd)
+	if not CONFIG.DisableInLobby then return false end
+	if not p or not p.Parent then return true end
+	if hasTool(p, "Gun") or hasTool(p, "Knife") then
+		return false
+	end
+	if not murd then
+		murd = findMurderer()
+	end
+	if not murd then
+		return true
+	end
+	if next(playerData) ~= nil then
+		local info = playerData[p.Name]
+		if not info or info.Dead or not info.Role then
+			return true
+		end
+	end
+	local char = p.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if hrp and isPointInLobby(hrp.Position) then
+		return true
+	end
+	return false
+end
+
+isLocalInLobby = function()
+	if not CONFIG.DisableInLobby then return false end
+	if hasTool(localPlayer, "Gun") or hasTool(localPlayer, "Knife") then
+		return false
+	end
+	local murd = findMurderer()
+	if not murd then
+		return true
+	end
+	return isPlayerInLobby(localPlayer, murd)
+end
+
 -- ============================================================================
 -- 3. 8 MM2 PREDICTION METHODS + ANGLE-AWARE SOLVER + FIXED JUMP OFFSET & LOS
 -- ============================================================================
@@ -434,10 +558,17 @@ local Pred = {
 	},
 	AIM_PART_PRIORITY_HIGH_ELEV = {
 		"UpperTorso",
+		"Head",
 		"HumanoidRootPart",
 		"Torso",
 		"LowerTorso",
+	},
+	AIM_PART_PRIORITY_LOW_ELEV = {
+		"UpperTorso",
 		"Head",
+		"HumanoidRootPart",
+		"Torso",
+		"LowerTorso",
 	},
 	MODES = {
 		"IMM",
@@ -627,6 +758,7 @@ local function refreshWorldFilters()
 	mapParams.FilterDescendantsInstances = mapFilter
 	losParams.FilterDescendantsInstances = losFilter
 	innocentParams.FilterDescendantsInstances = innocentFilter
+	innocentCount = #innocentFilter
 	filterDirty = false
 end
 
@@ -651,6 +783,10 @@ local function getShooterOriginsFast(includeFutureSelf)
 	if ls.gunHandle and ls.gunHandle.Parent then
 		n = n + 1
 		originsScratch[n] = ls.gunHandle.Position
+	elseif ls.hrp and ls.hrp.Parent and ls.hasGun then
+		-- Gun in backpack: estimate held muzzle height/offset instead of tall Head origin
+		n = n + 1
+		originsScratch[n] = (ls.hrp.CFrame * CFrame.new(1.2, 0.45, -0.75)).Position
 	end
 	if ls.head and ls.head.Parent then
 		n = n + 1
@@ -681,17 +817,20 @@ local function getShooterOriginsFast(includeFutureSelf)
 			or (myHum.FloorMaterial == Enum.Material.Air and math.abs(myVel.Y) > 2.5)
 		)
 		if myH.Magnitude > 2.0 or shooterAir then
+			local mParams = getMapParams()
 			local uplink = math.clamp(tracker.smoothPing * 0.5, 0.02, 0.22)
 			local dy = 0
 			if shooterAir then
 				local uV = uplink * CONFIG.PredShooterFallOriginScale
-				dy = math.clamp(myVel.Y * uV - 0.5 * workspace.Gravity * uV * uV, -8, 8)
+				dy = math.clamp(myVel.Y * uV - 0.5 * workspace.Gravity * uV * uV, -9, 9)
 			end
 			local step = Vector3.new(myVel.X * uplink, dy, myVel.Z * uplink)
-			local wallHit = workspace:Raycast(originsScratch[1], step, getMapParams())
-			local futureOrigin = wallHit and (wallHit.Position + wallHit.Normal * 0.6) or (originsScratch[1] + step)
-			table.insert(originsScratch, 1, futureOrigin)
-			n = n + 1
+			local wallHit = workspace:Raycast(originsScratch[1], step, mParams)
+			local futureOrigin = wallHit and (wallHit.Position + wallHit.Normal * 0.55) or (originsScratch[1] + step)
+			if (futureOrigin - originsScratch[1]).Magnitude > 0.25 then
+				table.insert(originsScratch, 1, futureOrigin)
+				n = n + 1
+			end
 		end
 	end
 
@@ -707,7 +846,7 @@ end
 
 local function isLineBlockedByInnocent(origin, targetPos)
 	local iParams = getInnocentParams()
-	if #iParams.FilterDescendantsInstances == 0 then
+	if innocentCount == 0 then
 		return false
 	end
 	return workspace:Raycast(origin, targetPos - origin, iParams) ~= nil
@@ -727,6 +866,7 @@ function Pred.ensureVisuals()
 		return
 	end
 
+	if predVisuals.hl then predVisuals.hl:Destroy() predVisuals.hl = nil end
 	if predVisuals.dot then predVisuals.dot:Destroy() end
 	if predVisuals.origin then predVisuals.origin:Destroy() end
 
@@ -750,16 +890,16 @@ function Pred.ensureVisuals()
 	att1.Name = "PredAtt1"
 	att1.Parent = predDot
 
-	local predHL = Instance.new("Highlight")
-	predHL.Name = "ArethusaPredHL"
+	local predHL = Instance.new("SphereHandleAdornment")
+	predHL.Name = "ArethusaPredSphere"
 	predHL.Adornee = predDot
-	predHL.FillColor = CONFIG.PredReadyColor
-	predHL.OutlineColor = Color3.new(1, 1, 1)
-	predHL.FillTransparency = 0.15
-	predHL.OutlineTransparency = 0
-	predHL.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	predHL.Enabled = false
-	predHL.Parent = predDot
+	predHL.Radius = 0.42
+	predHL.Color3 = CONFIG.PredReadyColor
+	predHL.Transparency = 0.20
+	predHL.AlwaysOnTop = true
+	predHL.ZIndex = 3
+	predHL.Visible = false
+	predHL.Parent = shotAdornmentParent or predDot
 
 	local predBbg = Instance.new("BillboardGui")
 	predBbg.Name = "ArethusaPredTag"
@@ -807,7 +947,7 @@ end
 
 function Pred.hideVisuals()
 	if predVisuals.dot and predVisuals.dot.Transparency ~= 1 then predVisuals.dot.Transparency = 1 end
-	if predVisuals.hl and predVisuals.hl.Enabled then predVisuals.hl.Enabled = false end
+	if predVisuals.hl and predVisuals.hl.Visible then predVisuals.hl.Visible = false end
 	if predVisuals.bbg and predVisuals.bbg.Enabled then predVisuals.bbg.Enabled = false end
 	if predVisuals.beam and predVisuals.beam.Enabled then predVisuals.beam.Enabled = false end
 end
@@ -878,8 +1018,12 @@ function Pred.getDynamicPartPriority()
 	if tracker.isAirborne then
 		return Pred.AIM_PART_PRIORITY_AIR
 	end
-	if CONFIG.PredAngleSmart and tracker.angle.elevDeg > 18 then
-		return Pred.AIM_PART_PRIORITY_HIGH_ELEV
+	if CONFIG.PredAngleSmart then
+		if tracker.angle.elevDeg >= 15 then
+			return Pred.AIM_PART_PRIORITY_HIGH_ELEV
+		elseif tracker.angle.elevDeg <= -15 then
+			return Pred.AIM_PART_PRIORITY_LOW_ELEV
+		end
 	end
 	return Pred.AIM_PART_PRIORITY
 end
@@ -890,9 +1034,7 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 		return nil, nil, nil, false, false, false
 	end
 
-	local ls = ensureLocalState()
-	local checkSecond = (nOrigins >= 2) and (ls.hrp ~= nil)
-		and (Vector3.new(ls.hrp.AssemblyLinearVelocity.X, 0, ls.hrp.AssemblyLinearVelocity.Z).Magnitude > 2.0)
+	local checkSecond = (nOrigins >= 2) and ((origins[2] - origins[1]).Magnitude > 0.30)
 
 	local sawInnocentBlock = false
 	local function hasClearPath(pt)
@@ -910,7 +1052,36 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 
 	local upperTorso = murdChar:FindFirstChild("UpperTorso")
 	local hrpPart = murdChar:FindFirstChild("HumanoidRootPart")
-	if upperTorso and upperTorso:IsA("BasePart") and hrpPart and hrpPart:IsA("BasePart") then
+	local headPart = murdChar:FindFirstChild("Head")
+	local elevDeg = CONFIG.PredAngleSmart and tracker.angle.elevDeg or 0
+
+	-- Angle & height smart primary core check:
+	-- 1) Airborne: test HRP center first (avoids R15 jump animation tilt)
+	-- 2) Steep upward angle (elevDeg >= 15): bias upper chest/head to clear stairs & balcony edges
+	-- 3) Steep downward angle (elevDeg <= -15): bias upper chest/head to clear own floor railing
+	-- 4) Level angle: test TorsoCore midpoint for widest hitbox margin
+	if tracker.isAirborne then
+		if hrpPart and hrpPart:IsA("BasePart") then
+			local airPt = hrpPart.Position + delta
+			if hasClearPath(airPt) then
+				return airPt, "HumanoidRootPart", hrpPart, true, false, false
+			end
+		end
+	elseif elevDeg >= 15 then
+		if upperTorso and upperTorso:IsA("BasePart") then
+			local highPt = upperTorso.Position + Vector3.new(0, upperTorso.Size.Y * 0.22, 0) + delta
+			if hasClearPath(highPt) then
+				return highPt, "UpperChest", upperTorso, true, false, false
+			end
+		end
+	elseif elevDeg <= -15 then
+		if upperTorso and upperTorso:IsA("BasePart") and headPart and headPart:IsA("BasePart") then
+			local downPt = upperTorso.Position:Lerp(headPart.Position, 0.28) + delta
+			if hasClearPath(downPt) then
+				return downPt, "UpperTorso", upperTorso, true, false, false
+			end
+		end
+	elseif upperTorso and upperTorso:IsA("BasePart") and hrpPart and hrpPart:IsA("BasePart") then
 		local corePt = upperTorso.Position:Lerp(hrpPart.Position, 0.35) + delta
 		if hasClearPath(corePt) then
 			return corePt, "TorsoCore", upperTorso, true, false, false
@@ -930,14 +1101,18 @@ function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCorner
 	end
 
 	if allowCornerSweep then
-		for _, partName in ipairs({"UpperTorso", "HumanoidRootPart", "Torso", "Head"}) do
+		local sweepOrder = (elevDeg >= 12) and {"Head", "UpperTorso", "HumanoidRootPart", "Torso"}
+			or {"UpperTorso", "HumanoidRootPart", "Torso", "Head"}
+		for _, partName in ipairs(sweepOrder) do
 			local part = murdChar:FindFirstChild(partName)
 			if part and part:IsA("BasePart") and part.Size.X >= 0.7 then
 				local center = part.Position + delta
-				local rx = part.CFrame.RightVector * (part.Size.X * 0.12)
-				local ry = part.CFrame.UpVector * (part.Size.Y * 0.12)
+				local rx = part.CFrame.RightVector * (part.Size.X * 0.22)
+				local upScale = (elevDeg >= 12) and 0.32 or 0.16
+				local ryUp = part.CFrame.UpVector * (part.Size.Y * upScale)
+				local ryDn = -part.CFrame.UpVector * (part.Size.Y * 0.16)
 				for i = 1, 4 do
-					local off = (i == 1 and rx) or (i == 2 and -rx) or (i == 3 and ry) or -ry
+					local off = (i == 1 and ryUp) or (i == 2 and rx) or (i == 3 and -rx) or ryDn
 					local pt = center + off
 					if hasClearPath(pt) then
 						return pt, partName, part, true, false, true
@@ -1041,6 +1216,7 @@ function Pred.resetTracker(p, char, hrp, hum, pos)
 	tracker.imm.mu = { 0.20, 0.20, 0.14, 0.12, 0.14, 0.08, 0.12 }
 	tracker.imm.forecasts = {}
 	tracker.imm.dominant = "Parabolic"
+	tracker.imm.lastPush = 0
 	filterDirty = true
 end
 
@@ -1165,6 +1341,13 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 		local probeY = math.min(math.max(startPos.Y, y) + 0.65, ceilCapY)
 		local probeOrigin = Vector3.new(destXZ.X, probeY, destXZ.Z)
 		local floorHit = workspace:Raycast(probeOrigin, VEC_DOWN_120, mParams)
+		if (not floorHit or (startPos.Y - (floorHit.Position.Y + stand)) > 6.5) and effVelY <= 5 then
+			local innerOrigin = Vector3.new(startPos.X + (destXZ.X - startPos.X) * 0.72, probeY, startPos.Z + (destXZ.Z - startPos.Z) * 0.72)
+			local innerHit = workspace:Raycast(innerOrigin, VEC_DOWN_120, mParams)
+			if innerHit and (not floorHit or innerHit.Position.Y > floorHit.Position.Y) then
+				floorHit = innerHit
+			end
+		end
 		if floorHit then
 			local groundY = floorHit.Position.Y + stand
 			local dh = startPos.Y - groundY
@@ -1206,27 +1389,55 @@ function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
 		return Vector3.new(startPos.X, startPos.Y, startPos.Z)
 	end
 
-	local topOffset = 3.2
+	local topOffset = math.clamp(3.6 + math.max(0, velY) * t, 3.2, 7.8)
 	local lowCeil = workspace:Raycast(startPos, Vector3.new(0, topOffset, 0), mParams)
 	if lowCeil then
 		topOffset = math.max(0.25, (lowCeil.Position.Y - startPos.Y) - 0.2)
 	end
-	local midHit = workspace:Raycast(Vector3.new(0.5 * (startPos.X + destXZ.X), startPos.Y + topOffset, 0.5 * (startPos.Z + destXZ.Z)), VEC_DOWN_10, mParams)
+	local midHit = workspace:Raycast(Vector3.new(0.5 * (startPos.X + destXZ.X), startPos.Y + topOffset, 0.5 * (startPos.Z + destXZ.Z)), VEC_DOWN_14, mParams)
 	local destHit = workspace:Raycast(Vector3.new(destXZ.X, startPos.Y + topOffset, destXZ.Z), VEC_DOWN_25, mParams)
 	local minDropY = startPos.Y + math.min(0, velY) * t - 0.5 * g * t * t
+
+	local maxClimb = math.max(3.6, horizDist * 1.38)
+	local maxDescend = math.max(3.0, horizDist * 1.25)
 
 	if destHit then
 		local targetGroundY = destHit.Position.Y + stand
 		local diff = targetGroundY - startPos.Y
-		if diff > 0 and diff <= 3.1 then
+		if diff > 0 and diff <= maxClimb then
 			local midDiff = midHit and ((midHit.Position.Y + stand) - startPos.Y) or diff
-			local maxClimb = math.max(1.2, horizDist * 1.15)
-			if midDiff >= -0.8 and midDiff <= (diff + 0.65) then
-				return Vector3.new(destXZ.X, startPos.Y + math.min(diff, maxClimb), destXZ.Z)
+			if midDiff >= -0.9 and midDiff <= (diff + 0.85) then
+				local climbTarget = startPos.Y + math.min(diff, maxClimb)
+				if velY > 2.2 then
+					climbTarget = climbTarget * 0.72 + math.clamp(startPos.Y + velY * t, startPos.Y, climbTarget + 0.4) * 0.28
+				end
+				return Vector3.new(destXZ.X, climbTarget, destXZ.Z)
 			end
 			return Vector3.new(destXZ.X, startPos.Y, destXZ.Z)
-		elseif diff <= 0 and diff >= -2.6 then
-			return Vector3.new(destXZ.X, math.max(targetGroundY, minDropY), destXZ.Z)
+		elseif diff <= 0 and diff >= -maxDescend then
+			local descTarget = math.max(targetGroundY, minDropY)
+			if velY < -2.2 and (startPos.Y - targetGroundY) > 0.6 then
+				descTarget = math.max(targetGroundY, descTarget * 0.75 + (startPos.Y + velY * t) * 0.25)
+			end
+			return Vector3.new(destXZ.X, descTarget, destXZ.Z)
+		end
+	end
+
+	-- Catwalk / narrow stair edge guard: when grounded & not falling, check nearby foothold before assuming cliff drop
+	if velY > -2.5 then
+		local invH = 1 / horizDist
+		local latX, latZ = -dz * invH * 0.80, dx * invH * 0.80
+		local nearHit = midHit
+		if not nearHit or math.abs((nearHit.Position.Y + stand) - startPos.Y) > 2.6 then
+			local sideA = workspace:Raycast(Vector3.new(destXZ.X + latX, startPos.Y + topOffset, destXZ.Z + latZ), VEC_DOWN_10, mParams)
+			local sideB = (not sideA) and workspace:Raycast(Vector3.new(destXZ.X - latX, startPos.Y + topOffset, destXZ.Z - latZ), VEC_DOWN_10, mParams) or nil
+			nearHit = sideA or sideB
+		end
+		if nearHit then
+			local nearY = nearHit.Position.Y + stand
+			if (nearY - startPos.Y) >= -2.4 and (nearY - startPos.Y) <= maxClimb then
+				return Vector3.new(destXZ.X, nearY, destXZ.Z)
+			end
 		end
 	end
 
@@ -1310,17 +1521,19 @@ function Pred.computeAngleProfile(shooterPos, murdPos, murdVelXZ, murdLookXZ)
 
 	local scale = 1.0
 	local tag = "STD"
-	local jumpAdjustY = 0
+	local slopeMove = (not tracker.isAirborne) and (math.abs(tracker.parabolic.velY or 0) > 2.2)
 
 	if CONFIG.PredAngleSmart then
 		if shooterAir then
 			tag = "JUMP"
 		elseif tracker.isAirborne then
 			tag = (tracker.kalman.velY < -6) and "FALL" or "AIR"
-		elseif prof.elevDeg < -14 then
+		elseif prof.elevDeg <= -15 then
 			tag = "ABOVE"
-		elseif prof.elevDeg > 18 then
+		elseif prof.elevDeg >= 15 then
 			tag = "BELOW"
+		elseif slopeMove then
+			tag = "SLOPE"
 		elseif math.abs(prof.angularRate) > 0.42 and distXZ < 34 then
 			tag = "ORBIT"
 		elseif prof.crossing > 0.72 then
@@ -2028,6 +2241,10 @@ function Pred.getAnglePriorWeights()
 	if tracker.isAirborne then
 		w[1] = w[1] + 0.14
 		w[2] = w[2] + 0.08
+	elseif math.abs(tracker.parabolic.velY or 0) > 2.2 or math.abs(prof.elevDeg) >= 15 then
+		w[1] = w[1] + 0.10
+		w[2] = w[2] + 0.08
+		w[6] = w[6] + 0.06
 	end
 
 	local sum = 0
@@ -2089,15 +2306,16 @@ function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
 		end
 	end
 
-	if not isPacketStall then
+	if not isPacketStall and (not imm.lastPush or (now - imm.lastPush) >= 0.025) then
+		imm.lastPush = now
 		local h = CONFIG.PredImmEvalHorizon
 		local p1 = Pred.forecastParabolicXZ(pos, h)
 		local p2 = Pred.forecastKalmanXZ(pos, h)
 		local p3 = Pred.forecastStrafeXZ(pos, h, shooterPos)
-		local p4Full = Pred.forecastPursuitPath(pos, h, mParams, 2)
+		local p4Full = tracker.isStopped and pos or Pred.forecastPursuitPath(pos, h, mParams, 2)
 		local p4 = Vector3.new(p4Full.X, 0, p4Full.Z)
 		local p5 = Pred.forecastAngularXZ(pos, h, shooterPos)
-		local p6Full = Pred.forecastCornerPath(pos, h, mParams, 2)
+		local p6Full = tracker.isStopped and pos or Pred.forecastCornerPath(pos, h, mParams, 2)
 		local p6 = Vector3.new(p6Full.X, 0, p6Full.Z)
 		local p7 = Pred.forecastAdaptiveXZ(pos, h)
 
@@ -2169,9 +2387,10 @@ function Pred.forecastByActiveMode(mode, pos, t, mParams, shooterPos, fullScan)
 	local p1 = Pred.forecastParabolicXZ(pos, t)
 	local p2 = Pred.forecastKalmanXZ(pos, t)
 	local p3 = Pred.forecastStrafeXZ(pos, t, shooterPos)
-	local p4Full = Pred.forecastPursuitPath(pos, t, mParams, fullScan and 4 or 2)
+	local fastMove = tracker.parabolic.velXZ.Magnitude > 1.2
+	local p4Full = fastMove and Pred.forecastPursuitPath(pos, t, mParams, fullScan and 3 or 2) or pos
 	local p5 = Pred.forecastAngularXZ(pos, t, shooterPos)
-	local p6Full = Pred.forecastCornerPath(pos, t, mParams, fullScan and 4 or 2)
+	local p6Full = fastMove and Pred.forecastCornerPath(pos, t, mParams, fullScan and 3 or 2) or pos
 	local p7 = Pred.forecastAdaptiveXZ(pos, t)
 
 	local blendX = sharp[1] * p1.X + sharp[2] * p2.X + sharp[3] * p3.X + sharp[4] * p4Full.X + sharp[5] * p5.X + sharp[6] * p6Full.X + sharp[7] * p7.X
@@ -2376,7 +2595,10 @@ function Pred.update(dt)
 	Pred.updateKalman(pos, rawVelXZ, rawVel.Y, safeDt, isPacketStall, murdHum, tracker.measVelY, hasFreshMeasVy)
 	Pred.updateParabolic(murdHum, rawVel, safeDt, isPacketStall, tracker.measVelY, hasFreshMeasVy)
 	Pred.updateStrafe(now, pos)
-	Pred.updatePursuit(murd, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
+	if (now - lastPursuitUpdate) >= 0.10 then
+		lastPursuitUpdate = now
+		Pred.updatePursuit(murd, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
+	end
 	Pred.updateAngular(pos, tracker.parabolic.velXZ, shooterPos, safeDt)
 	Pred.updateCorner(tracker.parabolic.velXZ, safeDt)
 	Pred.updateAdaptive()
@@ -2404,7 +2626,7 @@ function Pred.update(dt)
 	tracker.lastPos = pos
 
 	local hasGunNow = localHasGun()
-	if not peekShooterPosOverride then
+	if not peekShooterPosOverride and (hasGunNow or (CONFIG.ShowPredictionDot and not CONFIG.ShowPredOnlyWithGun)) then
 		local doFullSweep = hasGunNow and CONFIG.AutoShoot and ((tracker.frameCount % 4) == 0)
 		Pred.solveFinalAim(0, doFullSweep, false)
 	end
@@ -2419,7 +2641,7 @@ function Pred.update(dt)
 			predVisuals.dot.CFrame = CFrame.new(tracker.aimPos)
 			if predVisuals.dot.Transparency ~= 0.15 then
 				predVisuals.dot.Transparency = 0.15
-				predVisuals.hl.Enabled = true
+				predVisuals.hl.Visible = true
 				predVisuals.bbg.Enabled = true
 				predVisuals.beam.Enabled = true
 			end
@@ -2427,7 +2649,7 @@ function Pred.update(dt)
 			if predVisuals.lastColor ~= col then
 				predVisuals.lastColor = col
 				predVisuals.dot.Color = col
-				predVisuals.hl.FillColor = col
+				predVisuals.hl.Color3 = col
 				predVisuals.label.TextColor3 = col
 				predVisuals.beam.Color = ColorSequence.new(col)
 			end
@@ -2462,22 +2684,64 @@ function Pred.cycleMode()
 end
 
 -- ============================================================================
--- 4. ZERO-LAG PERSISTENT ESP CACHE (HIGHLIGHT + ROLE TAG)
+-- 4. ZERO-LAG DECAL-STYLE ROLE DOT ESP (NO HIGHLIGHTS / NO TEXT BILLBOARDS)
 -- ============================================================================
 local espCache = {}
 
-local function getBillboardAnchor(char, cached)
+local function getDotAnchor(char, cached)
 	local head = (cached and cached.head and cached.head.Parent == char) and cached.head or char:FindFirstChild("Head")
 	if head and head:IsA("BasePart") then
 		if cached then cached.head = head end
-		return head, Vector3.new(0, 2.3, 0)
+		return head, Vector3.new(0, CONFIG.EspDotOffsetY, 0)
 	end
 	local hrp = (cached and cached.hrp and cached.hrp.Parent == char) and cached.hrp or char:FindFirstChild("HumanoidRootPart")
 	if hrp and hrp:IsA("BasePart") then
 		if cached then cached.hrp = hrp end
-		return hrp, Vector3.new(0, 3.6, 0)
+		return hrp, Vector3.new(0, CONFIG.EspDotOffsetY + 1.4, 0)
 	end
-	return char, Vector3.new(0, 3.8, 0)
+	return char, Vector3.new(0, CONFIG.EspDotOffsetY + 1.6, 0)
+end
+
+local function createRoleDotGui(name, adornee, worldOffset, sizeMul)
+	local bbg = Instance.new("BillboardGui")
+	bbg.Name = name
+	bbg.Adornee = adornee
+	bbg.AlwaysOnTop = true
+	bbg.LightInfluence = 0
+	bbg.Active = false
+	bbg.Size = UDim2.new(CONFIG.EspDotScale * 5 * (sizeMul or 1), 0, CONFIG.EspDotScale * 5 * (sizeMul or 1), 0)
+	bbg.StudsOffset = Vector3.zero
+	bbg.StudsOffsetWorldSpace = worldOffset
+	bbg.Enabled = false
+
+	local dot = Instance.new("Frame")
+	dot.Name = "Dot"
+	dot.AnchorPoint = Vector2.new(0.5, 0.5)
+	dot.Position = UDim2.fromScale(0.5, 0.5)
+	dot.Size = UDim2.fromScale(0.86, 0.86)
+	dot.BackgroundColor3 = CONFIG.InnocentColor
+	dot.BackgroundTransparency = 0.08
+	dot.BorderSizePixel = 0
+	dot.Parent = bbg
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = dot
+
+	local stroke = Instance.new("UIStroke")
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Color = Color3.new(0, 0, 0)
+	stroke.Thickness = 1.5
+	stroke.Transparency = 0.25
+	stroke.Parent = dot
+
+	local minPx = math.max(4, math.round(CONFIG.EspDotMinPx * (sizeMul or 1)))
+	local sizeConstraint = Instance.new("UISizeConstraint")
+	sizeConstraint.MinSize = Vector2.new(minPx, minPx)
+	sizeConstraint.MaxSize = Vector2.new(26, 26)
+	sizeConstraint.Parent = bbg
+
+	return bbg, dot
 end
 
 local function getOrCreatePlayerESP(char)
@@ -2485,50 +2749,23 @@ local function getOrCreatePlayerESP(char)
 		return nil
 	end
 	local cached = espCache[char]
-	if cached and cached.hl and cached.hl.Parent and cached.bbg and cached.bbg.Parent then
+	if cached and cached.bbg and cached.bbg.Parent then
 		return cached
 	end
 
-	for _, name in ipairs({"ArethusaHL", "ArethusaTag", "ArethusaBox"}) do
+	for _, name in ipairs({"ArethusaHL", "ArethusaTag", "ArethusaBox", "ArethusaDot"}) do
 		local old = char:FindFirstChild(name)
 		if old then old:Destroy() end
 	end
 
-	local hl = Instance.new("Highlight")
-	hl.Name = "ArethusaHL"
-	hl.Adornee = char
-	hl.FillTransparency = CONFIG.HighlightFillTransparency
-	hl.OutlineTransparency = CONFIG.HighlightOutlineTransparency
-	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	hl.Parent = char
-
-	local adornee, worldOffset = getBillboardAnchor(char, nil)
-	local bbg = Instance.new("BillboardGui")
-	bbg.Name = "ArethusaTag"
-	bbg.Adornee = adornee
-	bbg.AlwaysOnTop = true
-	bbg.Size = UDim2.fromOffset(250, 24)
-	bbg.StudsOffset = Vector3.zero
-	bbg.StudsOffsetWorldSpace = worldOffset
-	bbg.Enabled = false
+	local adornee, worldOffset = getDotAnchor(char, nil)
+	local bbg, dot = createRoleDotGui("ArethusaDot", adornee, worldOffset, 1)
 	bbg.Parent = char
 
-	local tl = Instance.new("TextLabel")
-	tl.Size = UDim2.fromScale(1, 1)
-	tl.BackgroundTransparency = 1
-	tl.Font = Enum.Font.GothamBold
-	tl.TextSize = 14
-	tl.TextWrapped = false
-	tl.TextStrokeColor3 = Color3.new(0, 0, 0)
-	tl.TextStrokeTransparency = 0.15
-	tl.Parent = bbg
-
 	cached = {
-		hl = hl,
 		bbg = bbg,
-		tl = tl,
+		dot = dot,
 		role = "",
-		lastText = "",
 		head = char:FindFirstChild("Head"),
 		hrp = char:FindFirstChild("HumanoidRootPart"),
 		hum = char:FindFirstChildOfClass("Humanoid"),
@@ -2540,18 +2777,26 @@ end
 local function removePlayerESP(char)
 	local cached = espCache[char]
 	if cached then
-		if cached.hl then cached.hl:Destroy() end
 		if cached.bbg then cached.bbg:Destroy() end
 		espCache[char] = nil
+	end
+end
+
+local function hideAllPlayerESP()
+	for _, cached in pairs(espCache) do
+		if cached.bbg and cached.bbg.Enabled then
+			cached.bbg.Enabled = false
+		end
 	end
 end
 
 local function syncRoles()
 	rolesDirty = false
 	local murd, sher, hero = refreshRoles()
-	local ls = ensureLocalState()
-	local myHRP = ls.hrp
-	local iHaveGun = ls.hasGun
+	if CONFIG.DisableInLobby and (not murd or isLocalInLobby()) then
+		hideAllPlayerESP()
+		return
+	end
 
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= localPlayer and p.Character then
@@ -2560,13 +2805,10 @@ local function syncRoles()
 			if cached then
 				local hum = (cached.hum and cached.hum.Parent == char) and cached.hum or char:FindFirstChildOfClass("Humanoid")
 				cached.hum = hum
-				if not hum or hum.Health <= 0 then
-					if cached.hl.Enabled then cached.hl.Enabled = false end
+				if not hum or hum.Health <= 0 or isPlayerInLobby(p, murd) then
 					if cached.bbg.Enabled then cached.bbg.Enabled = false end
 				else
-					if not cached.hl.Enabled then cached.hl.Enabled = true end
-
-					local adornee, worldOffset = getBillboardAnchor(char, cached)
+					local adornee, worldOffset = getDotAnchor(char, cached)
 					if cached.bbg.Adornee ~= adornee then
 						cached.bbg.Adornee = adornee
 						cached.bbg.StudsOffsetWorldSpace = worldOffset
@@ -2577,59 +2819,25 @@ local function syncRoles()
 						or (p == sher and "SHERIFF")
 						or "INNOCENT"
 
-					local hrp = (cached.hrp and cached.hrp.Parent == char) and cached.hrp or char:FindFirstChild("HumanoidRootPart")
-					cached.hrp = hrp
-					local distStr = (myHRP and hrp) and string.format(" · %dm", math.round((hrp.Position - myHRP.Position).Magnitude)) or ""
-
 					if cached.role ~= newRole then
 						cached.role = newRole
 						if newRole == "MURDERER" then
-							local col = Color3.fromRGB(255, 30, 30)
-							cached.hl.FillColor = col
-							cached.hl.OutlineColor = col
-							cached.tl.TextColor3 = col
-							cached.bbg.Enabled = true
+							cached.dot.BackgroundColor3 = CONFIG.MurdererColor
+							cached.bbg.Size = UDim2.new(CONFIG.EspDotScale * 6.2, 0, CONFIG.EspDotScale * 6.2, 0)
 						elseif newRole == "HERO" then
-							local col = CONFIG.HeroColor
-							cached.hl.FillColor = col
-							cached.hl.OutlineColor = col
-							cached.tl.TextColor3 = col
-							cached.bbg.Enabled = true
+							cached.dot.BackgroundColor3 = CONFIG.HeroColor
+							cached.bbg.Size = UDim2.new(CONFIG.EspDotScale * 5.6, 0, CONFIG.EspDotScale * 5.6, 0)
 						elseif newRole == "SHERIFF" then
-							local col = Color3.fromRGB(0, 160, 255)
-							cached.hl.FillColor = col
-							cached.hl.OutlineColor = col
-							cached.tl.TextColor3 = col
-							cached.bbg.Enabled = true
+							cached.dot.BackgroundColor3 = CONFIG.SheriffColor
+							cached.bbg.Size = UDim2.new(CONFIG.EspDotScale * 5.6, 0, CONFIG.EspDotScale * 5.6, 0)
 						else
-							local col = Color3.fromRGB(50, 255, 50)
-							cached.hl.FillColor = col
-							cached.hl.OutlineColor = col
-							cached.bbg.Enabled = false
+							cached.dot.BackgroundColor3 = CONFIG.InnocentColor
+							cached.bbg.Size = UDim2.new(CONFIG.EspDotScale * 4.5, 0, CONFIG.EspDotScale * 4.5, 0)
 						end
-					elseif newRole ~= "INNOCENT" and not cached.bbg.Enabled then
-						cached.bbg.Enabled = true
 					end
 
-					if newRole ~= "INNOCENT" then
-						local nextText
-						if newRole == "MURDERER" then
-							local armedTag = char:FindFirstChild("Knife") and " [KNIFE]" or ""
-							local losTag = ""
-							if iHaveGun and tracker.player == p then
-								losTag = tracker.hasLOS and " [CLEAR]"
-									or (tracker.wallbangReady and " [WALLBANG]" or " [COVER]")
-							end
-							nextText = "MURDERER" .. armedTag .. distStr .. losTag
-						elseif newRole == "HERO" then
-							nextText = "HERO" .. distStr
-						else
-							nextText = "SHERIFF" .. distStr
-						end
-						if cached.lastText ~= nextText then
-							cached.lastText = nextText
-							cached.tl.Text = nextText
-						end
+					if not cached.bbg.Enabled then
+						cached.bbg.Enabled = true
 					end
 				end
 			end
@@ -2842,6 +3050,7 @@ end
 
 local function applyTrapESP(desc)
 	if desc.Name == "Trap" and desc.Parent and (desc.Parent:IsA("Folder") or desc.Parent:IsA("Model")) then
+		local trapAdornee = desc:IsA("BasePart") and desc or desc:FindFirstChildWhichIsA("BasePart", true)
 		if desc:IsA("BasePart") then
 			desc.Transparency = 0
 		else
@@ -2851,22 +3060,19 @@ local function applyTrapESP(desc)
 				end
 			end
 		end
-		if not desc:FindFirstChild("ArethusaTrapHL") then
-			local hl = Instance.new("Highlight")
-			hl.Name = "ArethusaTrapHL"
-			hl.Adornee = desc
-			hl.FillColor = Color3.fromRGB(255, 120, 0)
-			hl.OutlineColor = Color3.fromRGB(255, 120, 0)
-			hl.FillTransparency = CONFIG.HighlightFillTransparency
-			hl.OutlineTransparency = CONFIG.HighlightOutlineTransparency
-			hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-			hl.Parent = desc
+		local oldHL = desc:FindFirstChild("ArethusaTrapHL")
+		if oldHL then oldHL:Destroy() end
+		if trapAdornee and not desc:FindFirstChild("ArethusaTrapDot") then
+			local bbg, dot = createRoleDotGui("ArethusaTrapDot", trapAdornee, Vector3.new(0, 0.8, 0), 0.9)
+			dot.BackgroundColor3 = CONFIG.TrapDotColor
+			bbg.Enabled = true
+			bbg.Parent = desc
 		end
 	end
 end
 
 -- ============================================================================
--- 6. DROPPED GUN AURA + BILLBOARD TEXT + LOOP-TELEPORT GRABBER
+-- 6. DROPPED GUN AURA + DOT INDICATOR + LOOP-TELEPORT GRABBER
 -- ============================================================================
 local auraConn = nil
 local lastPullAt = 0
@@ -2917,14 +3123,11 @@ local function cleanupGunAura()
 		auraConn:Disconnect()
 		auraConn = nil
 	end
-	if activeGunVisuals.hl then
-		activeGunVisuals.hl:Destroy()
-		activeGunVisuals.hl = nil
-	end
 	if activeGunVisuals.bbg then
 		activeGunVisuals.bbg:Destroy()
 		activeGunVisuals.bbg = nil
 	end
+	activeGunVisuals.hl = nil
 	activeGunVisuals.tl = nil
 	activeGunVisuals.lastDist = -1
 	if activeCylinder then
@@ -2943,48 +3146,19 @@ local function setupGunAura(gunDrop)
 	lastPullAt = 0
 	filterDirty = true
 
-	for _, oldName in ipairs({"ArethusaGunHL", "ArethusaGunTag"}) do
+	for _, oldName in ipairs({"ArethusaGunHL", "ArethusaGunTag", "ArethusaGunDot"}) do
 		local old = gunDrop:FindFirstChild(oldName, true)
 		if old then old:Destroy() end
 	end
 
 	local gunAdornee = resolveGunPart(gunDrop) or gunDrop
 
-	local hl = Instance.new("Highlight")
-	hl.Name = "ArethusaGunHL"
-	hl.Adornee = gunDrop
-	hl.FillColor = Color3.fromRGB(255, 235, 20)
-	hl.OutlineColor = Color3.fromRGB(255, 235, 20)
-	hl.FillTransparency = CONFIG.HighlightFillTransparency
-	hl.OutlineTransparency = CONFIG.HighlightOutlineTransparency
-	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	hl.Parent = gunDrop
-
-	local bbg = Instance.new("BillboardGui")
-	bbg.Name = "ArethusaGunTag"
-	bbg.Adornee = gunAdornee
-	bbg.AlwaysOnTop = true
-	bbg.Active = false
-	bbg.Size = UDim2.fromOffset(180, 26)
-	bbg.StudsOffset = Vector3.zero
-	bbg.StudsOffsetWorldSpace = Vector3.new(0, 2.2, 0)
+	local bbg, dot = createRoleDotGui("ArethusaGunDot", gunAdornee, Vector3.new(0, 1.8, 0), 1.15)
+	dot.BackgroundColor3 = Color3.fromRGB(255, 235, 20)
+	bbg.Enabled = true
 	bbg.Parent = gunDrop
 
-	local tl = Instance.new("TextLabel")
-	tl.Size = UDim2.fromScale(1, 1)
-	tl.BackgroundTransparency = 1
-	tl.Font = Enum.Font.GothamBold
-	tl.TextSize = 15
-	tl.TextStrokeColor3 = Color3.new(0, 0, 0)
-	tl.TextStrokeTransparency = 0.1
-	tl.TextColor3 = Color3.fromRGB(255, 235, 20)
-	tl.Text = "GUN DROP"
-	tl.Parent = bbg
-
-	activeGunVisuals.hl = hl
 	activeGunVisuals.bbg = bbg
-	activeGunVisuals.tl = tl
-	activeGunVisuals.lastDist = -1
 
 	notify("Dropped Gun", "Gun spawned! Tap revolver button or enter 7-stud aura.")
 
@@ -3032,6 +3206,11 @@ local function setupGunAura(gunDrop)
 			return
 		end
 
+		if isLocalInLobby() then
+			gunGrabActive = false
+			return
+		end
+
 		local resolvedPart = resolveGunPart(activeGunDrop)
 		if resolvedPart and bbg.Adornee ~= resolvedPart then
 			bbg.Adornee = resolvedPart
@@ -3046,12 +3225,6 @@ local function setupGunAura(gunDrop)
 
 		local currentGunPos = resolvedPart and resolvedPart.Position or activeGunDrop:GetPivot().Position
 		updateCylinderPose(currentGunPos)
-
-		local roundedDist = math.round((hrp.Position - currentGunPos).Magnitude)
-		if activeGunVisuals.lastDist ~= roundedDist then
-			activeGunVisuals.lastDist = roundedDist
-			tl.Text = string.format("GUN DROP · %dm", roundedDist)
-		end
 
 		if isMurdererPlayer(localPlayer) then
 			gunGrabActive = false
@@ -3082,6 +3255,12 @@ local function setupGunAura(gunDrop)
 end
 
 local function toggleGunGrabLoop()
+	if isLocalInLobby() then
+		gunGrabActive = false
+		notify("Gun Grab", "Disabled in lobby.")
+		return
+	end
+
 	if isMurdererPlayer(localPlayer) then
 		gunGrabActive = false
 		notify("Gun Grab", "Murderer cannot pick up the gun!")
@@ -3328,9 +3507,13 @@ table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 			end
 		end)
 		return
+	elseif name == "Lobby" then
+		lobbyBoundsCache.model = nil
+		lobbyBoundsCache.valid = false
+		return
 	end
 
-	if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Smoke") or desc:IsA("Fire") or desc:IsA("Sparkles") then
+	if SKIP_FX_CLASS[desc.ClassName] then
 		if CONFIG.FPSBooster and not isArethusaObj(desc) then
 			desc.Enabled = false
 		end
@@ -3366,7 +3549,7 @@ task.spawn(function()
 			trackCoin(desc)
 		elseif name == "Trap" then
 			applyTrapESP(desc)
-		elseif CONFIG.FPSBooster and (desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Smoke") or desc:IsA("Fire") or desc:IsA("Sparkles")) then
+		elseif CONFIG.FPSBooster and SKIP_FX_CLASS[desc.ClassName] then
 			if not isArethusaObj(desc) then
 				desc.Enabled = false
 			end
@@ -3612,15 +3795,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		tracer.CFrame = lookCF
 		tracer.Parent = workspace
 
-		local hl = Instance.new("Highlight")
-		hl.Adornee = tracer
-		hl.FillColor = col
-		hl.OutlineColor = Color3.new(1, 1, 1)
-		hl.FillTransparency = 0.15
-		hl.OutlineTransparency = 0.3
-		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-		hl.Parent = tracer
-
 		TweenService:Create(tracer, TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 			Transparency = 1,
 			Size = Vector3.new(0.01, 0.01, dist),
@@ -3828,9 +4002,11 @@ local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParam
 	local velDir, velSpd = Pred.safeUnitXZ(velXZ or Vector3.zero)
 	if velSpd > 1.2 and (allowLocalStep or allowRingPeek) then
 		local baseD = CONFIG.UnmissableSyncDist
+		local ySign = (myPos.Y >= targetPos.Y - 1.0) and 1 or -1
+		local yOffsets = (ySign > 0) and { 0.2, 2.5, -1.8 } or { 0.2, -1.8, 2.5 }
 		for _, dist in ipairs({ baseD, baseD + 3.0, math.max(9.0, baseD - 2.0) }) do
 			for _, sign in ipairs({ -1, 1 }) do
-				for _, yOff in ipairs({ 0.2, 2.5 }) do
+				for _, yOff in ipairs(yOffsets) do
 					local cand = Vector3.new(
 						targetPos.X + velDir.X * (sign * dist),
 						targetPos.Y + yOff,
@@ -3847,11 +4023,13 @@ local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParam
 	if allowLocalStep then
 		local rightVec = myHRP.CFrame.RightVector
 		local lookVec = myHRP.CFrame.LookVector
+		local vertDir = (targetPos.Y >= myPos.Y) and 1 or -1
 		local localOffsets = {}
 		for _, r in ipairs({4.5, 8.0}) do
 			table.insert(localOffsets, rightVec * r)
 			table.insert(localOffsets, -rightVec * r)
-			table.insert(localOffsets, Vector3.new(0, r, 0))
+			table.insert(localOffsets, Vector3.new(0, vertDir * r, 0))
+			table.insert(localOffsets, Vector3.new(0, -vertDir * r, 0))
 			table.insert(localOffsets, lookVec * r)
 		end
 
@@ -3873,9 +4051,10 @@ local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParam
 	local murdLookFlat = Pred.safeUnitXZ(murdLook or Vector3.new(0, 0, -1))
 	local backCand = nil
 	local fallbackCand = nil
+	local ringYOffsets = (myPos.Y < targetPos.Y - 3.0) and { -1.8, 0.3, 3.2, -5.0, 6.5 } or { 0.3, 3.2, 6.5, -2.2 }
 
 	for _, radius in ipairs({ CONFIG.UnmissableSyncDist, CONFIG.WallbangStandOffMin, 15, CONFIG.WallbangStandOffMax }) do
-		for _, yOff in ipairs({ 0.3, 3.2, 6.5 }) do
+		for _, yOff in ipairs(ringYOffsets) do
 			for step = 0, 11 do
 				local ang = (step / 12) * (math.pi * 2)
 				local cosA, sinA = math.cos(ang), math.sin(ang)
@@ -3906,6 +4085,12 @@ end
 local function shootMurderer(silentNoNotify)
 	if isShooting then return end
 	if os.clock() < cooldownEnd then return end
+	if isLocalInLobby() then
+		if not silentNoNotify then
+			notify("Shoot", "Disabled in lobby.")
+		end
+		return
+	end
 
 	local murd = findMurderer()
 	if not murd or not murd.Character or murd == localPlayer then
@@ -3985,7 +4170,15 @@ local function shootMurderer(silentNoNotify)
 			local murdDist = (targetPos - originPos).Magnitude
 			local murdSpd = tracker.parabolic.velXZ.Magnitude
 			local needsWallbang = (not tracker.hasLOS) and CONFIG.Wallbang
-			local needsUnmissable = CONFIG.UnmissableSync and tracker.hasLOS and (murdDist > 11.5 or murdSpd > 3.0 or tracker.isAirborne or tracker.angle.shooterAirborne or tracker.isEdgeShot)
+			local needsUnmissable = CONFIG.UnmissableSync and tracker.hasLOS and (
+				murdDist > 11.5
+				or murdSpd > 3.0
+				or tracker.isAirborne
+				or tracker.angle.shooterAirborne
+				or math.abs(tracker.angle.elevDeg) > 15
+				or math.abs(tracker.parabolic.velY) > 2.2
+				or tracker.isEdgeShot
+			)
 
 			local baseSync = needsWallbang and CONFIG.WallbangPeekWait or CONFIG.UnmissableSyncWait
 			local peekSync = math.clamp(math.max(baseSync, tracker.smoothPing * 0.45 + 0.055) + tracker.pingJitter * 0.35, 0.075, 0.195)
@@ -3993,7 +4186,7 @@ local function shootMurderer(silentNoNotify)
 			local peekCF = nil
 			if (needsWallbang and CONFIG.WallbangBlinkPeek) or needsUnmissable then
 				local peekAimTarget = targetPos
-				if murdSpd > 1.0 then
+				if murdSpd > 1.0 or tracker.isAirborne or math.abs(tracker.parabolic.velY) > 2.2 then
 					Pred.solveFinalAim(peekSync, true, false)
 					peekAimTarget = tracker.aimPos or targetPos
 				end
@@ -4887,23 +5080,70 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 	end
 end))
 
--- Main Heartbeat loop: Prediction + Coin Aura + Loading Bar + ESP + AutoShoot
+-- Main Heartbeat loop: Lobby Gate + Prediction + Coin Aura + Loading Bar + Dot ESP + AutoShoot
 local lastEspSync = 0
 local wasOnCooldown = false
 local lastGrabVisualState = false
 
 table.insert(connections, RunService.Heartbeat:Connect(function(dt)
-	Pred.update(dt)
+	local now = os.clock()
+	local inLobby = isLocalInLobby()
+
+	if inLobby then
+		if not wasInLobby then
+			wasInLobby = true
+			gunGrabActive = false
+			cooldownEnd = 0
+			Pred.clearTarget()
+			hideAllPlayerESP()
+			restoreTrackedCoins()
+			local ls = ensureLocalState()
+			if ls.hum and ls.hum.WalkSpeed == CONFIG.TargetWalkSpeed then
+				ls.hum.WalkSpeed = 16
+			end
+			if shootBtn and shootBtn.root.Visible then shootBtn.root.Visible = false end
+			if revolverBtn and revolverBtn.root.Visible then revolverBtn.root.Visible = false end
+		end
+		if gunGrabActive ~= lastGrabVisualState then
+			lastGrabVisualState = gunGrabActive
+			setRevolverVisual(gunGrabActive)
+		end
+		if wasOnCooldown then
+			wasOnCooldown = false
+			cooldownBarFill.Size = UDim2.fromScale(1, 1)
+			cooldownBarBg.Visible = false
+			setCrosshairTransparency(CONFIG.CrosshairTransparency)
+		end
+		return
+	elseif wasInLobby then
+		wasInLobby = false
+		rolesDirty = true
+		filterDirty = true
+		local ls = ensureLocalState()
+		if ls.hum and ls.hum.Health > 0 then
+			ls.hum.WalkSpeed = CONFIG.TargetWalkSpeed
+		end
+		if shootBtn and not shootBtn.root.Visible then shootBtn.root.Visible = true end
+		if revolverBtn and not revolverBtn.root.Visible then revolverBtn.root.Visible = true end
+	end
+
+	local hasGunNow = localHasGun()
+	local predInterval = hasGunNow and (1 / 60) or (1 / 30)
+	predStepAccum = predStepAccum + dt
+	if predStepAccum >= predInterval then
+		local stepDt = predStepAccum
+		predStepAccum = 0
+		Pred.update(stepDt)
+	end
 
 	if gunGrabActive ~= lastGrabVisualState then
 		lastGrabVisualState = gunGrabActive
 		setRevolverVisual(gunGrabActive)
 	end
 
-	local now = os.clock()
 	stepCoinAura(now, isShooting)
 
-	if not localHasGun() then
+	if not hasGunNow then
 		cooldownEnd = 0
 	end
 
@@ -4922,7 +5162,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		setCrosshairTransparency(CONFIG.CrosshairTransparency)
 	end
 
-	if rolesDirty or (now - lastEspSync >= 0.25) then
+	if rolesDirty or (now - lastEspSync >= 0.40) then
 		lastEspSync = now
 		syncRoles()
 	end
@@ -4972,6 +5212,7 @@ screenGui.Destroying:Connect(function()
 		shotAdornmentAnchor:Destroy()
 		shotAdornmentAnchor = nil
 	end
+	if predVisuals.hl then predVisuals.hl:Destroy() predVisuals.hl = nil end
 	if predVisuals.dot then predVisuals.dot:Destroy() predVisuals.dot = nil end
 	if predVisuals.origin then predVisuals.origin:Destroy() predVisuals.origin = nil end
 	for char in pairs(espCache) do
@@ -4979,4 +5220,4 @@ screenGui.Destroying:Connect(function()
 	end
 end)
 
-notify("Arethusa", "Loaded: Detailed Tracer + 7-Stud Coin Aura (C) + Unmissable Sync (U) + Pred (P) + WB (V).")
+notify("Arethusa", "Loaded: Role Dots + Lobby Gate + Angle/Height Pred + 7-Stud Coin Aura.")
