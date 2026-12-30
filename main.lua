@@ -41,8 +41,12 @@ local CONFIG = {
 	PredShooterJumpBias = 0, -- keep aim dead-center on torso hitbox (no upward overshoot)
 	PredShooterFallOriginScale = 0.55, -- uplink vertical velocity scale for local jump/fall origin
 	PredAutoTune = true, -- closed-loop error calibration + adaptive Kalman/IMM tuning
-	PredAutoScaleMin = 0.80, -- lower clamp for closed-loop auto lead multiplier
-	PredAutoScaleMax = 1.18, -- upper clamp for closed-loop auto lead multiplier
+	PredAutoScaleMin = 0.76, -- lower clamp for closed-loop auto lead multiplier
+	PredAutoScaleMax = 1.28, -- upper clamp for closed-loop auto lead multiplier
+	PredAutoBiasMin = -0.035, -- lower clamp for closed-loop latency bias (s)
+	PredAutoBiasMax = 0.065, -- upper clamp for closed-loop latency bias (s)
+	PredTurnDampMin = 0.72, -- lower clamp for closed-loop strafe/turn damping
+	PredTurnDampMax = 1.05, -- upper clamp for closed-loop strafe/turn damping
 	AutoShootMinConfidence = 0.48, -- minimum stability confidence [0..1] for AutoShoot
 	EquipSyncDelay = 0.10, -- wait after equipping from backpack so server/handle pose syncs
 	ShowPredictionDot = true,
@@ -88,6 +92,7 @@ local CONFIG = {
 	RoleDotSize = 14,
 	RoleDotOutlineThickness = 1.5,
 	RoleDotHeightOffset = 0.55,
+	RoleDotRotationSpeed = 120,
 	MurdererColor = Color3.fromRGB(255, 35, 35),
 	SheriffColor = Color3.fromRGB(0, 165, 255),
 	HeroColor = Color3.fromRGB(185, 95, 255),
@@ -585,7 +590,10 @@ local tracker = {
 	repInterval = 0.05,
 	stallComp = 0,
 	autoLeadScale = 1.0,
+	autoTimeBias = 0.0,
+	autoTurnDamp = 1.0,
 	autoErrorRMS = 0.5,
+	autoLateralRMS = 0.25,
 	lastCalSampleAt = 0,
 	calQueue = {},
 
@@ -1085,7 +1093,10 @@ function Pred.resetTracker(p, char, hrp, hum, pos)
 	tracker.repInterval = 0.05
 	tracker.stallComp = 0
 	tracker.autoLeadScale = 1.0
+	tracker.autoTimeBias = 0.0
+	tracker.autoTurnDamp = 1.0
 	tracker.autoErrorRMS = 0.5
+	tracker.autoLateralRMS = 0.25
 	tracker.lastCalSampleAt = 0
 	tracker.calQueue = {}
 
@@ -1434,15 +1445,18 @@ function Pred.computeAngleProfile(shooterPos, murdPos, murdVelXZ, murdLookXZ)
 			tag = "AWAY"
 		end
 
-		-- Smart maneuver attenuation: trim linear overshoot on rapid strafe/orbit, slight boost on clean rush/away
+		-- Smart maneuver attenuation: trim linear overshoot on rapid strafe/orbit, boost clean radial/high-elev shots
 		local osc = tracker.strafe.oscScore
-		if osc > 0.35 and distXZ > 14 then
-			scale = scale - math.clamp((osc - 0.35) * 0.13, 0, 0.08)
+		if osc > 0.30 and distXZ > 12 then
+			scale = scale - math.clamp((osc - 0.30) * 0.14, 0, 0.09)
 		end
-		if math.abs(prof.angularRate) > 0.45 and distXZ < 34 then
-			scale = scale - math.clamp((math.abs(prof.angularRate) - 0.45) * 0.06, 0, 0.04)
+		if math.abs(prof.angularRate) > 0.42 and distXZ < 36 then
+			scale = scale - math.clamp((math.abs(prof.angularRate) - 0.42) * 0.065, 0, 0.045)
 		end
-		if (prof.closing > 0.70 or prof.closing < -0.70) and osc < 0.20 then
+		if (prof.closing > 0.68 or prof.closing < -0.68) and osc < 0.20 then
+			scale = scale + 0.02
+		end
+		if math.abs(prof.elevDeg) > 22 and osc < 0.25 then
 			scale = scale + 0.015
 		end
 	end
@@ -1462,15 +1476,18 @@ function Pred.updateKalman(pos, rawVelXZ, rawVelY, dt, isPacketStall, murdHum, m
 	local tau = 0.14
 	local sigmaA2 = 85.0
 	if CONFIG.PredAutoTune then
-		if intentTurn or tracker.strafe.oscScore > 0.45 then
-			tau = 0.09
-			sigmaA2 = 175.0
-			k.p11 = math.max(k.p11, 80.0)
-			k.p22 = math.max(k.p22, 120.0)
-			k.accXZ = k.accXZ * 0.25
-		elseif tracker.strafe.oscScore < 0.18 and k.innovNorm < 1.3 then
-			tau = 0.18
-			sigmaA2 = 42.0
+		local latBoost = math.clamp((tracker.autoLateralRMS - 0.45) * 65.0, 0, 75.0)
+		if intentTurn or tracker.strafe.oscScore > 0.40 then
+			tau = 0.085
+			sigmaA2 = 175.0 + latBoost
+			k.p11 = math.max(k.p11, 85.0)
+			k.p22 = math.max(k.p22, 125.0)
+			k.accXZ = k.accXZ * 0.22
+		elseif tracker.strafe.oscScore < 0.18 and k.innovNorm < 1.3 and tracker.autoErrorRMS < 0.9 then
+			tau = 0.19
+			sigmaA2 = 38.0
+		else
+			sigmaA2 = 85.0 + latBoost * 0.6
 		end
 	end
 
@@ -2202,7 +2219,8 @@ function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
 
 	if evalEntry and not isPacketStall and (now - evalEntry.evalAt) <= 0.18 then
 		local speedH = tracker.parabolic.velXZ.Magnitude
-		local sigma = math.max(0.30, 0.22 + speedH * 0.022 + tracker.pingJitter * 1.35)
+		local errScale = CONFIG.PredAutoTune and (tracker.autoErrorRMS * 0.35) or 0
+		local sigma = math.max(0.28, 0.20 + speedH * 0.020 + tracker.pingJitter * 1.30 + errScale)
 		local inv2Var = 0.5 / (sigma * sigma)
 		local regimeShift = CONFIG.PredAutoTune and math.clamp(
 			math.max((tracker.kalman.innovNorm - 1.4) / 2.0, tracker.strafe.oscScore * 0.7),
@@ -2296,7 +2314,8 @@ function Pred.updateAutoCalibration(now, pos, isPacketStall)
 	end
 
 	if evalEntry and not isPacketStall and (now - evalEntry.evalAt) <= 0.16 then
-		local timeRatio = math.clamp((now - evalEntry.t0) / evalEntry.h, 0.80, 1.25)
+		local actualDt = math.max(0.02, now - evalEntry.t0)
+		local timeRatio = math.clamp(actualDt / evalEntry.h, 0.80, 1.25)
 		local predDX = (evalEntry.predPos.X - evalEntry.pos0.X) * timeRatio
 		local predDY = (evalEntry.predPos.Y - evalEntry.pos0.Y) * timeRatio
 		local predDZ = (evalEntry.predPos.Z - evalEntry.pos0.Z) * timeRatio
@@ -2310,28 +2329,54 @@ function Pred.updateAutoCalibration(now, pos, isPacketStall)
 		local err3DSq = errX * errX + errY * errY + errZ * errZ
 		tracker.autoErrorRMS = math.sqrt(tracker.autoErrorRMS * tracker.autoErrorRMS * 0.82 + math.min(64.0, err3DSq) * 0.18)
 
-		if CONFIG.PredAutoTune and not tracker.isStopped and err3DSq < 36.0 then
-			local predLenSq = predDX * predDX + predDZ * predDZ
-			if predLenSq > 0.64 then
-				local dot = actDX * predDX + actDZ * predDZ
-				if dot > 0.25 * predLenSq then
-					local ratio = math.clamp(dot / predLenSq, 0.72, 1.32)
+		local predLenSq = predDX * predDX + predDZ * predDZ
+		if predLenSq > 0.36 then
+			local predLen = math.sqrt(predLenSq)
+			local actSqXZ = actDX * actDX + actDZ * actDZ
+			local dot = actDX * predDX + actDZ * predDZ
+			local errPerpSq = math.max(0, actSqXZ - (dot * dot) / predLenSq)
+			tracker.autoLateralRMS = math.sqrt(tracker.autoLateralRMS * tracker.autoLateralRMS * 0.82 + math.min(36.0, errPerpSq) * 0.18)
+
+			if CONFIG.PredAutoTune and not tracker.isStopped and err3DSq < 25.0 then
+				local along = dot / predLen
+				local alongErr = along - predLen
+				local estSpd = predLen / math.max(0.03, evalEntry.h * timeRatio)
+				if evalEntry.isOsc then
+					if dot > 0.15 * predLenSq then
+						local ratio = math.clamp(dot / predLenSq, 0.65, 1.18)
+						local obsDamp = math.clamp(evalEntry.usedTurnDamp * ratio, CONFIG.PredTurnDampMin, CONFIG.PredTurnDampMax)
+						tracker.autoTurnDamp = tracker.autoTurnDamp * 0.84 + obsDamp * 0.16
+					else
+						tracker.autoTurnDamp = tracker.autoTurnDamp * 0.88 + CONFIG.PredTurnDampMin * 0.12
+					end
+				elseif dot > 0.25 * predLenSq then
+					local ratio = math.clamp(dot / predLenSq, 0.76, 1.28)
 					local obsScale = math.clamp(evalEntry.usedScale * ratio, CONFIG.PredAutoScaleMin, CONFIG.PredAutoScaleMax)
-					tracker.autoLeadScale = tracker.autoLeadScale * 0.88 + obsScale * 0.12
+					tracker.autoLeadScale = tracker.autoLeadScale * 0.85 + obsScale * 0.15
+					if estSpd > 6.0 then
+						local dtErr = math.clamp(alongErr / estSpd, -0.025, 0.025)
+						local obsBias = math.clamp(evalEntry.usedBias + dtErr * 0.45, CONFIG.PredAutoBiasMin, CONFIG.PredAutoBiasMax)
+						tracker.autoTimeBias = tracker.autoTimeBias * 0.86 + obsBias * 0.14
+					end
 				else
-					tracker.autoLeadScale = tracker.autoLeadScale * 0.94 + math.max(CONFIG.PredAutoScaleMin, 0.92) * 0.06
+					tracker.autoLeadScale = tracker.autoLeadScale * 0.92 + math.max(CONFIG.PredAutoScaleMin, 0.92) * 0.08
 				end
-			else
-				tracker.autoLeadScale = tracker.autoLeadScale * 0.96 + 1.0 * 0.04
 			end
+		elseif CONFIG.PredAutoTune then
+			tracker.autoLeadScale = tracker.autoLeadScale * 0.96 + 1.0 * 0.04
+			tracker.autoTimeBias = tracker.autoTimeBias * 0.94
 		end
 	elseif tracker.isStopped then
 		tracker.autoLeadScale = tracker.autoLeadScale * 0.96 + 1.0 * 0.04
+		tracker.autoTurnDamp = tracker.autoTurnDamp * 0.95 + 1.0 * 0.05
+		tracker.autoTimeBias = tracker.autoTimeBias * 0.94
 		tracker.autoErrorRMS = tracker.autoErrorRMS * 0.92 + 0.35 * 0.08
+		tracker.autoLateralRMS = tracker.autoLateralRMS * 0.92 + 0.20 * 0.08
 	end
 
-	if (not isPacketStall) and tracker.predPos and (now - tracker.lastCalSampleAt) >= 0.030 then
-		local h = math.clamp(tracker.leadTime * tracker.angle.leadScale + tracker.stallComp, CONFIG.PredMinLead, CONFIG.PredMaxLead)
+	if (not isPacketStall) and tracker.predPos and tracker.effectiveLead > 0 and (now - tracker.lastCalSampleAt) >= 0.028 then
+		local h = math.clamp(tracker.effectiveLead, CONFIG.PredMinLead, CONFIG.PredMaxLead)
+		local isOsc = (tracker.strafe.oscScore >= 0.25) or (math.abs(tracker.corner.yawRate) >= 1.1)
 		tracker.lastCalSampleAt = now
 		table.insert(calQ, {
 			t0 = now,
@@ -2340,6 +2385,9 @@ function Pred.updateAutoCalibration(now, pos, isPacketStall)
 			pos0 = pos,
 			predPos = tracker.predPos,
 			usedScale = CONFIG.PredAutoTune and tracker.autoLeadScale or 1.0,
+			usedBias = CONFIG.PredAutoTune and tracker.autoTimeBias or 0.0,
+			usedTurnDamp = CONFIG.PredAutoTune and tracker.autoTurnDamp or 1.0,
+			isOsc = isOsc,
 		})
 		while #calQ > 32 do
 			table.remove(calQ, 1)
@@ -2427,8 +2475,11 @@ function Pred.solveFinalAim(extraLead, fullScan, allowCornerSweep, overrideOrigi
 	local shooterPos = origins[1] or (ensureLocalState().hrp and ensureLocalState().hrp.Position)
 
 	Pred.computeAngleProfile(shooterPos, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
-	local autoScale = CONFIG.PredAutoTune and tracker.autoLeadScale or 1.0
-	local t = math.clamp(tracker.leadTime * tracker.angle.leadScale * autoScale + tracker.stallComp + (extraLead or 0), CONFIG.PredMinLead, CONFIG.PredMaxLead)
+	local baseLead = tracker.leadTime + (CONFIG.PredAutoTune and tracker.autoTimeBias or 0)
+	local isOscNow = (tracker.strafe.oscScore >= 0.25) or (math.abs(tracker.corner.yawRate) >= 1.1)
+	local turnScale = (CONFIG.PredAutoTune and isOscNow) and tracker.autoTurnDamp or 1.0
+	local autoScale = CONFIG.PredAutoTune and (tracker.autoLeadScale * turnScale) or 1.0
+	local t = math.clamp(baseLead * tracker.angle.leadScale * autoScale + tracker.stallComp + (extraLead or 0), CONFIG.PredMinLead, CONFIG.PredMaxLead)
 	tracker.effectiveLead = t
 
 	local mode = Pred.getActiveMode()
@@ -2689,7 +2740,7 @@ function Pred.update(dt)
 
 			local modeTag = (tracker.activeMode == "IMM") and ("IMM:" .. tracker.imm.dominant) or tracker.activeMode
 			local angleTag = CONFIG.PredAngleSmart and (" [" .. tracker.angle.tag .. "]") or ""
-			local tuneTag = CONFIG.PredAutoTune and string.format(" · %.2fx", tracker.autoLeadScale) or ""
+			local tuneTag = CONFIG.PredAutoTune and string.format(" · %.2fx%+.0fms", tracker.autoLeadScale, tracker.autoTimeBias * 1000) or ""
 			local stateTag = tracker.hasLOS and "" or (tracker.wallbangReady and " [WB]" or " [COV]")
 			local nextText = string.format("◎ [%s]%s %s · %dms%s%s", modeTag, angleTag, tracker.aimPart, math.round(tracker.effectiveLead * 1000), tuneTag, stateTag)
 			if predVisuals.lastText ~= nextText then
@@ -2718,9 +2769,10 @@ function Pred.cycleMode()
 end
 
 -- ============================================================================
--- 4. ALWAYS-ON-TOP ROLE DOT ESP (WORLD-PINNED ABOVE HEAD, HIDDEN IN LOBBY/DEAD)
+-- 4. ALWAYS-ON-TOP ROLE DOT ESP (WORLD-PINNED ABOVE HEAD, ROTATES, CONSTANT SIZE)
 -- ============================================================================
 local espCache = {}
+local roleDotRotationDeg = 0
 
 local function getRoleDotTopPart(char, cached)
 	local head = (cached and cached.head and cached.head.Parent == char) and cached.head or char:FindFirstChild("Head")
@@ -2766,7 +2818,7 @@ local function getOrCreatePlayerESP(char)
 	att.Parent = topPart
 
 	local dotSize = CONFIG.RoleDotSize
-	local pad = math.ceil(CONFIG.RoleDotOutlineThickness * 2) + 2
+	local frameSize = dotSize + math.ceil(CONFIG.RoleDotOutlineThickness * 2) + 8
 
 	local bbg = Instance.new("BillboardGui")
 	bbg.Name = "ArethusaRoleDot"
@@ -2775,7 +2827,7 @@ local function getOrCreatePlayerESP(char)
 	bbg.Active = false
 	bbg.LightInfluence = 0
 	bbg.MaxDistance = math.huge
-	bbg.Size = UDim2.fromOffset(dotSize + pad, dotSize + pad)
+	bbg.Size = UDim2.fromOffset(frameSize, frameSize)
 	bbg.StudsOffset = Vector3.zero
 	bbg.StudsOffsetWorldSpace = Vector3.zero
 	bbg.Enabled = false
@@ -2792,7 +2844,7 @@ local function getOrCreatePlayerESP(char)
 	dot.Parent = bbg
 
 	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(1, 0)
+	corner.CornerRadius = UDim.new(0.28, 0)
 	corner.Parent = dot
 
 	local stroke = Instance.new("UIStroke")
@@ -2832,9 +2884,8 @@ local function updateRoleDotWorldTop(cached, topPart, topY)
 	if cached.att.Parent ~= topPart then
 		cached.att.Parent = topPart
 	end
-	local worldOffset = Vector3.new(0, topY, 0)
-	local localPos = topPart.CFrame:VectorToObjectSpace(worldOffset)
-	cached.att.Position = localPos
+	local topWorld = Vector3.new(topPart.Position.X, topPart.Position.Y + topY, topPart.Position.Z)
+	cached.att.Position = topPart.CFrame:PointToObjectSpace(topWorld)
 end
 
 local function syncRoles()
@@ -2863,6 +2914,7 @@ local function syncRoles()
 						end
 					else
 						updateRoleDotWorldTop(cached, topPart, topY)
+						cached.dot.Rotation = roleDotRotationDeg
 
 						local newRole = (p == murd and "MURDERER")
 							or (p == hero and "HERO")
@@ -2898,12 +2950,16 @@ local function syncRoles()
 	end
 end
 
-local function updateAllRoleDotAnchors()
+local function updateAllRoleDotAnchors(dt)
+	roleDotRotationDeg = (roleDotRotationDeg + (CONFIG.RoleDotRotationSpeed or 120) * (dt or (1 / 60))) % 360
 	for char, cached in pairs(espCache) do
 		if char.Parent and cached.bbg and cached.bbg.Enabled and cached.att and cached.att.Parent then
 			local topPart, topY = getRoleDotTopPart(char, cached)
 			if topPart then
 				updateRoleDotWorldTop(cached, topPart, topY)
+			end
+			if cached.dot and cached.dot.Parent then
+				cached.dot.Rotation = roleDotRotationDeg
 			end
 		end
 	end
@@ -3828,11 +3884,51 @@ local function getLocalHandleOffset(myHRP, gun)
 	return Vector3.new(1.25, 0.35, -0.85)
 end
 
-local function buildInsideMurdPose(myHRP, gun, corePos)
+local function findInsideMurdPose(myHRP, gun, corePos, murdLook, murdVelXZ, mParams)
 	local handleRel = getLocalHandleOffset(myHRP, gun)
-	local hrpCF = CFrame.new(corePos - handleRel)
-	local estHandle = (hrpCF * CFrame.new(handleRel)).Position
-	return hrpCF, estHandle
+	local curPos = myHRP.Position
+	local flatVel = Pred.safeUnitXZ(murdVelXZ or Vector3.zero)
+	local flatLook = Pred.safeUnitXZ(murdLook or Vector3.zero)
+	local behindDir = (flatVel.Magnitude > 0.5 and -flatVel) or (flatLook.Magnitude > 0.5 and -flatLook) or Pred.safeUnitXZ(curPos - corePos)
+	if behindDir.Magnitude < 0.5 then
+		behindDir = Vector3.new(0, 0, 1)
+	end
+
+	local candDirs = {
+		behindDir,
+		-behindDir,
+		Vector3.new(-behindDir.Z, 0, behindDir.X),
+		Vector3.new(behindDir.Z, 0, -behindDir.X),
+		Pred.safeUnitXZ(behindDir + Vector3.new(-behindDir.Z, 0, behindDir.X)),
+		Pred.safeUnitXZ(behindDir - Vector3.new(-behindDir.Z, 0, behindDir.X)),
+	}
+
+	for _, standDist in ipairs({ 3.0, 2.2, 4.2, 5.2 }) do
+		for _, dir in ipairs(candDirs) do
+			if dir.Magnitude > 0.5 then
+				local desiredHandle = corePos + dir * standDist
+				local lookAtVec = corePos - desiredHandle
+				if Vector3.new(lookAtVec.X, 0, lookAtVec.Z).Magnitude > 0.05 then
+					local rot = CFrame.lookAt(Vector3.zero, Vector3.new(lookAtVec.X, 0, lookAtVec.Z)).Rotation
+					local candHRPPos = desiredHandle - rot:VectorToWorldSpace(handleRel)
+					local candCF = rot + candHRPPos
+					local estHandle = (candCF * CFrame.new(handleRel)).Position
+					if not workspace:Raycast(candHRPPos, estHandle - candHRPPos, mParams)
+						and not workspace:Raycast(estHandle, corePos - estHandle, mParams)
+						and not workspace:Raycast(candHRPPos, Vector3.new(0, 1.5, 0), mParams)
+						and not isLineBlockedByInnocent(estHandle, corePos)
+					then
+						return candCF, estHandle
+					end
+				end
+			end
+		end
+	end
+
+	local fallbackRot = safeLookAtFlat(curPos, corePos, myHRP.CFrame).Rotation
+	local fbHandle = corePos + behindDir * 2.5
+	local fbCF = fallbackRot + (fbHandle - fallbackRot:VectorToWorldSpace(handleRel))
+	return fbCF, (fbCF * CFrame.new(handleRel)).Position
 end
 
 local function isValidPeekCandidate(cand, targetPos, mParams, lParams, fallbackCF)
@@ -4000,11 +4096,15 @@ local function shootMurderer(silentNoNotify)
 			local fireOrigin = originPos
 			local didInside = false
 			if CONFIG.BulletInsideMurd and (tracker.hasLOS or CONFIG.Wallbang) then
-				local liveCore = getMurdererHitboxCore(murdChar, (tracker.predPos and (tracker.predPos - murdHRP.Position) * 0.65) or Vector3.zero)
+				local liveCore, corePart = getMurdererHitboxCore(murdChar, Vector3.zero)
 				local innerAim = liveCore or targetPos
-				local offset = Vector3.new(0.08, 0.02, 0.06)
-				fireOrigin = innerAim - offset
-				targetPos = innerAim + offset
+				local lookFlat = Pred.safeUnitXZ(murdHRP.CFrame.LookVector)
+				if lookFlat.Magnitude < 0.5 then
+					lookFlat = Vector3.new(0, 0, -1)
+				end
+				local entryPad = (corePart and math.max(1.8, corePart.Size.Z + 1.2)) or 2.4
+				fireOrigin = innerAim - lookFlat * entryPad
+				targetPos = innerAim + lookFlat * 0.25
 				didInside = true
 				didWallbang = not tracker.hasLOS
 			else
@@ -4034,7 +4134,7 @@ local function shootMurderer(silentNoNotify)
 		elseif remoteKind == "CreateBeam" then
 			local insideAllowed = CONFIG.BulletInsideMurd and (tracker.hasLOS or CONFIG.Wallbang)
 			if insideAllowed then
-				local insideSync = math.clamp(math.max(CONFIG.BulletInsideMurdWait, tracker.smoothPing * 0.45 + 0.05) + tracker.pingJitter * 0.30, 0.070, 0.195)
+				local insideSync = math.clamp(math.max(CONFIG.BulletInsideMurdWait, tracker.smoothPing * 0.55 + 0.05) + tracker.pingJitter * 0.30, 0.080, 0.21)
 				local savedCF = myHRP.CFrame
 				local savedVel = myHRP.AssemblyLinearVelocity
 				local savedAutoRotate = myHum.AutoRotate
@@ -4047,24 +4147,39 @@ local function shootMurderer(silentNoNotify)
 				local shotVisualTarget = targetPos
 				local holding = true
 				local mParams = getMapParams()
+				local handleRel = getLocalHandleOffset(myHRP, gun)
 
-				local function computeLiveInsideGoal()
+				local seedCore = getMurdererHitboxCore(murdChar, Vector3.zero)
+				local initPoseCF = seedCore and findInsideMurdPose(myHRP, gun, seedCore, murdHRP.CFrame.LookVector, tracker.parabolic.velXZ, mParams) or nil
+				local lockedOffset = (initPoseCF and seedCore) and (initPoseCF.Position - seedCore) or Vector3.new(0, 0, 2.5)
+				local lockedRot = initPoseCF and initPoseCF.Rotation or savedCF.Rotation
+
+				local function computeLiveInsideGoal(leadT)
 					if not murdChar.Parent or not murdHRP.Parent then return nil end
-					local velLead = Pred.clampVecXZ(tracker.parabolic.velXZ * (insideSync * 0.45), tracker.walkCap * 0.15)
-					local vy = tracker.isAirborne and math.clamp(tracker.kalman.velY * (insideSync * 0.45), -4, 4) or 0
+					local t = leadT or (insideSync * 0.35)
+					local velLead = Pred.clampVecXZ(tracker.parabolic.velXZ * t, tracker.walkCap * 0.25)
+					local vy = tracker.isAirborne and math.clamp(tracker.kalman.velY * t, -5, 5) or 0
 					local core = getMurdererHitboxCore(murdChar, Vector3.new(velLead.X, vy, velLead.Z))
 					if not core then return nil end
-					local hrpCF, estHandle = buildInsideMurdPose(myHRP, gun, core)
-					if workspace:Raycast(core, estHandle - core, mParams) then
-						return CFrame.new(core), core
+					local nextCF = lockedRot + (core + lockedOffset)
+					local estHandle = (nextCF * CFrame.new(handleRel)).Position
+					if workspace:Raycast(core, estHandle - core, mParams)
+						or workspace:Raycast(nextCF.Position, estHandle - nextCF.Position, mParams)
+					then
+						local altCF = findInsideMurdPose(myHRP, gun, core, murdHRP.CFrame.LookVector, tracker.parabolic.velXZ, mParams)
+						if altCF then
+							initPoseCF = altCF
+							lockedOffset = altCF.Position - core
+							lockedRot = altCF.Rotation
+							nextCF = altCF
+						end
 					end
-					return hrpCF, core
+					return nextCF, core
 				end
 
-				local initPoseCF, initCore = computeLiveInsideGoal()
 				local holdConn = RunService.Heartbeat:Connect(function()
 					if holding and myHRP and myHRP.Parent and murdHRP and murdHRP.Parent then
-						local liveCF = computeLiveInsideGoal() or initPoseCF
+						local liveCF = computeLiveInsideGoal(insideSync * 0.35) or initPoseCF
 						if liveCF then
 							myHRP.AssemblyLinearVelocity = Vector3.zero
 							myHRP.AssemblyAngularVelocity = Vector3.zero
@@ -4078,27 +4193,34 @@ local function shootMurderer(silentNoNotify)
 
 				peekShooterPosOverride = savedCF.Position
 				local okInside, insideErr = pcall(function()
-					if initPoseCF then
+					local startCF = computeLiveInsideGoal(insideSync * 0.35) or initPoseCF
+					if startCF then
 						myHRP.AssemblyLinearVelocity = Vector3.zero
-						myHRP.CFrame = initPoseCF
+						myHRP.CFrame = startCF
 					end
 					task.wait(insideSync)
 
 					if not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then return end
-					local liveCore, corePart = getMurdererHitboxCore(murdChar, Vector3.zero)
+					local serverLead = math.clamp(tracker.smoothPing * 0.35 + 0.015, 0.015, 0.09)
+					local leadXZ = Pred.clampVecXZ(tracker.parabolic.velXZ * serverLead, tracker.walkCap * 0.25)
+					local leadY = tracker.isAirborne and math.clamp(tracker.kalman.velY * serverLead, -4, 4) or 0
+					local liveCore, corePart = getMurdererHitboxCore(murdChar, Vector3.new(leadXZ.X, leadY, leadXZ.Z))
 					local actualHandle = gun and gun:FindFirstChild("Handle")
-					local liveHandlePos = (actualHandle and actualHandle.Position) or (initCore or targetPos)
+					local liveHandlePos = (actualHandle and actualHandle.Position) or (myHRP.CFrame * CFrame.new(handleRel)).Position
 					if liveCore and corePart then
-						local aimPt = liveCore
-						if (aimPt - liveHandlePos).Magnitude < 0.05 then
-							aimPt = liveCore + Vector3.new(0, 0.22, 0)
+						local aimDir = liveCore - liveHandlePos
+						local aimDist = aimDir.Magnitude
+						local aimPt = (aimDist > 0.1) and (liveCore + (aimDir / aimDist) * 0.25) or (liveCore + Vector3.new(0, 0.25, 0))
+						if not isLineBlockedByInnocent(liveHandlePos, aimPt) then
+							shotVisualTarget = aimPt
+							cooldownTotal = reloadSec
+							cooldownEnd = os.clock() + reloadSec
+							didFire = true
+							fireGunRemoteAsync("CreateBeam", gunRemote, liveHandlePos, aimPt, true)
+							RunService.Heartbeat:Wait()
+						elseif silentNoNotify then
+							lastFailedAutoPeek = os.clock()
 						end
-						shotVisualTarget = aimPt
-						cooldownTotal = reloadSec
-						cooldownEnd = os.clock() + reloadSec
-						didFire = true
-						fireGunRemoteAsync("CreateBeam", gunRemote, liveHandlePos, aimPt, true)
-						RunService.Heartbeat:Wait()
 					end
 				end)
 
@@ -5063,7 +5185,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		lastEspSync = now
 		syncRoles()
 	else
-		updateAllRoleDotAnchors()
+		updateAllRoleDotAnchors(dt)
 	end
 
 	local hasTarget = tracker.player ~= nil and tracker.char ~= nil and tracker.hrp ~= nil
