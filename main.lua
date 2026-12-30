@@ -37,8 +37,8 @@ local CONFIG = {
 	-- Prediction Engine (3 Clean Modes: Adaptive | Direct | Strafe)
 	PredictionMode = "Adaptive", -- active method: "Adaptive", "Direct", "Strafe"
 	PredictionCycleKey = Enum.KeyCode.P, -- live hotkey to cycle methods
-	PredPingScale = 0.94, -- calibrated total RTT scale for MM2 hitscan remotes
-	PredInterpDelay = 0.048, -- base Roblox replication interpolation buffer (s)
+	PredPingScale = 1.00, -- calibrated total RTT scale for MM2 hitscan remotes
+	PredInterpDelay = 0.095, -- base Roblox replication interpolation buffer (s)
 	PredJitterScale = 0.42, -- adaptive buffer expansion on ping/snapshot jitter
 	PredMinLead = 0.035, -- minimum lead time (s)
 	PredMaxLead = 0.55, -- maximum lead time (s)
@@ -176,7 +176,6 @@ end
 local VEC_DOWN_10 = Vector3.new(0, -10, 0)
 local VEC_DOWN_14 = Vector3.new(0, -14, 0)
 local VEC_DOWN_25 = Vector3.new(0, -25, 0)
-local VEC_DOWN_50 = Vector3.new(0, -50, 0)
 local VEC_DOWN_120 = Vector3.new(0, -120, 0)
 local originsScratch = {}
 
@@ -1373,6 +1372,25 @@ function Pred.clearTarget()
 	Pred.hideVisuals()
 end
 
+Pred.pendingShotChecks = {}
+
+function Pred.queueShotVerify()
+	if not tracker.hrp or not tracker.predPos or not tracker.aimPos then return end
+	local pos0 = tracker.hrp.Position
+	local dirXZ = Pred.safeUnitXZ(tracker.velXZ)
+	if dirXZ.Magnitude < 0.5 then
+		dirXZ = Pred.safeUnitXZ(tracker.predPos - pos0)
+	end
+	table.insert(Pred.pendingShotChecks, {
+		at = os.clock() + tracker.effectiveLead,
+		aim = tracker.aimPos,
+		part = tracker.aimPart,
+		dirXZ = dirXZ,
+		leadMs = math.round(tracker.effectiveLead * 1000),
+		pingMs = math.round(tracker.smoothPing * 1000),
+	})
+end
+
 function Pred.update(dt)
 	local murd = findMurderer()
 	if not murd or not murd.Character or murd == localPlayer then
@@ -1394,6 +1412,22 @@ function Pred.update(dt)
 	end
 
 	local now = os.clock()
+
+	for i = #Pred.pendingShotChecks, 1, -1 do
+		local chk = Pred.pendingShotChecks[i]
+		if now >= chk.at then
+			table.remove(Pred.pendingShotChecks, i)
+			local actualPart = murdChar:FindFirstChild(chk.part)
+			local actualAim = (actualPart and actualPart:IsA("BasePart")) and actualPart.Position or murdHRP.Position
+			local errVec = actualAim - chk.aim
+			local errXZ = Vector3.new(errVec.X, 0, errVec.Z)
+			local along = (chk.dirXZ.Magnitude > 0.5) and errXZ:Dot(chk.dirXZ) or 0
+			local side = (chk.dirXZ.Magnitude > 0.5) and math.abs(errXZ.X * (-chk.dirXZ.Z) + errXZ.Z * chk.dirXZ.X) or errXZ.Magnitude
+			local dirTag = (along > 0.4) and "BEHIND" or ((along < -0.4) and "AHEAD" or "ON-LINE")
+			notify("Pred Check", string.format("%s %.1fst | Side %.1f | Y %+.1f | L:%dms P:%dms", dirTag, math.abs(along), side, errVec.Y, chk.leadMs, chk.pingMs))
+		end
+	end
+
 	local pos = murdHRP.Position
 	if tracker.char ~= murdChar or not tracker.lastRawPos or (pos - tracker.lastRawPos).Magnitude > 25 then
 		Pred.resetTracker(murd, murdChar, murdHRP, murdHum, pos)
@@ -3180,6 +3214,7 @@ local function shootMurderer(silentNoNotify)
 			cooldownTotal = reloadSec
 			cooldownEnd = os.clock() + reloadSec
 			fireGunRemoteAsync("Shoot", gunRemote, fireOrigin, targetPos)
+			Pred.queueShotVerify()
 			spawnShotLine(muzzlePos, targetPos, didWallbang)
 			if not silentNoNotify then
 				local modeTag = didWallbang and " [WALLBANG]" or ""
@@ -3292,6 +3327,7 @@ local function shootMurderer(silentNoNotify)
 			end
 
 			if didFire then
+				Pred.queueShotVerify()
 				spawnShotLine(muzzlePos, shotVisualTarget, didWallbang)
 				if not silentNoNotify then
 					local modeTag = didWallbang and " [WALLBANG]" or (peekCF and " [SYNC]" or "")
