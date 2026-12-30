@@ -7,8 +7,8 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local CollectionService = game:GetService("CollectionService")
 local GuiService = game:GetService("GuiService")
 
 local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
@@ -26,14 +26,31 @@ local CONFIG = {
 	TargetWalkSpeed = 17,
 	GunAuraRadius = 7, -- 7-stud tight radius
 
-	-- Coin Aura (optimized 7-stud loop-teleport collector)
-	CoinAura = true, -- toggleable anytime with CoinAuraKey
-	CoinAuraKey = Enum.KeyCode.C,
-	CoinAuraRadius = 7, -- 7-stud tight radius
-	CoinAuraInterval = 0.05, -- 20 Hz throttle (zero lag)
-	CoinAuraColor = Color3.fromRGB(255, 205, 45),
-
+	-- Prediction Engine (8 MM2 Methods: IMM | Kalman | Parabolic | Strafe | Pursuit | Angular | Corner | Adaptive)
+	PredictionMode = "IMM", -- active method: "IMM", "Kalman", "Parabolic", "Strafe", "Pursuit", "Angular", "Corner", "Adaptive"
+	PredictionCycleKey = Enum.KeyCode.P, -- live hotkey to cycle through the 8 prediction methods
+	PredPingScale = 0.96, -- calibrated RTT scale for MM2 hitscan remotes
+	PredInterpDelay = 0.048, -- base Roblox replication/interpolation buffer (s)
+	PredJitterScale = 0.45, -- adaptive buffer expansion on ping spikes
+	PredMinLead = 0.035, -- minimum lead time (s)
+	PredMaxLead = 0.65, -- maximum lead time (s)
+	PredMaxSpeed = 26, -- horizontal speed cap (studs/s)
+	PredStrafeWindow = 0.44, -- sliding history window (s) for A/D reversal & harmonic analysis
+	PredImmEvalHorizon = 0.12, -- lookback validation horizon (s) for IMM Bayesian model weights
+	PredAngleSmart = true, -- auto-adjust lead, IMM prior & aim part based on shooter-murderer angle
+	PredShooterJumpComp = true, -- auto-adjust aim & shooter origin when jumping or shooting from high ground
+	PredShooterJumpBias = 0.48, -- upward chest/head elevation bias (studs) when jumping or aiming down
+	PredShooterFallOriginScale = 0.55, -- uplink vertical velocity scale for local jump/fall origin
+	AutoShootMinConfidence = 0.42, -- minimum stability confidence [0..1] for AutoShoot
 	EquipSyncDelay = 0.10, -- wait after equipping from backpack so server/handle pose syncs
+	ShowPredictionDot = true,
+	ShowPredOnlyWithGun = false,
+
+	-- Unmissable Collinear Sync (eliminates sideways crossing error on CreateBeam/Shoot)
+	UnmissableSync = true, -- toggleable anytime with UnmissableSyncKey
+	UnmissableSyncKey = Enum.KeyCode.U,
+	UnmissableSyncDist = 9.5, -- safe collinear standoff distance (studs)
+	UnmissableSyncWait = 0.072, -- server CFrame sync wait (s)
 
 	-- Shot Tracer Line
 	ShowShotLine = true,
@@ -63,22 +80,13 @@ local CONFIG = {
 	AutoShootToggleKey = Enum.KeyCode.T,
 	AutoShoot = false, -- off on launch
 
-	-- 3D Movement & Ballistic Prediction
-	Prediction = true,
-	PredWindupSec = 0.08, -- base shot windup / replication delay (s)
-	PredMaxHorizLead = 4.5, -- max horizontal lead clamp (studs)
-	PredGravity = 196.2, -- Roblox gravity (studs/s^2)
-	PredGroundedVelY = 1.5, -- |vel.y| threshold when near floor
-	PredFlipDotThreshold = 0.25, -- dot product below which strafe direction flipped
-	PredFlipDampFactor = 0.25, -- horizontal lead multiplier right after A/D flip
-	PredFlipRecoverSec = 0.20, -- recovery duration back to full lead (s)
-
 	-- Highlight & Role Colors
 	HighlightFillTransparency = 0.85,
 	HighlightOutlineTransparency = 0.50,
 	HeroColor = Color3.fromRGB(185, 95, 255),
-	AutoShootColor = Color3.fromRGB(0, 230, 170),
-	WallbangColor = Color3.fromRGB(165, 110, 255),
+	PredReadyColor = Color3.fromRGB(0, 230, 170),
+	PredWallbangColor = Color3.fromRGB(165, 110, 255),
+	PredBlockedColor = Color3.fromRGB(255, 170, 40),
 
 	-- Shell Styling
 	GuiName = "ArethusaQuickShootGui",
@@ -159,7 +167,11 @@ local function notify(title, text)
 end
 
 -- Pre-allocated constants & scratch tables to avoid per-frame GC allocations
+local VEC_DOWN_10 = Vector3.new(0, -10, 0)
+local VEC_DOWN_14 = Vector3.new(0, -14, 0)
 local VEC_DOWN_25 = Vector3.new(0, -25, 0)
+local VEC_DOWN_50 = Vector3.new(0, -50, 0)
+local VEC_DOWN_120 = Vector3.new(0, -120, 0)
 local originsScratch = {}
 
 local scriptActive = true
@@ -177,6 +189,7 @@ local cooldownTotal = CONFIG.ReloadTime
 local filterDirty = true
 local shotAdornmentParent = nil
 local shotAdornmentAnchor = nil
+local peekShooterPosOverride = nil
 
 local localState = {
 	char = nil,
@@ -195,6 +208,25 @@ local function clearConnList(list)
 		list[i]:Disconnect()
 		list[i] = nil
 	end
+end
+
+local function makeBeamAnchor(name, attName)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = Vector3.new(0.1, 0.1, 0.1)
+	p.Transparency = 1
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanTouch = false
+	p.CanQuery = false
+	p.CastShadow = false
+	p.Parent = workspace
+	local att = Instance.new("Attachment")
+	if attName then
+		att.Name = attName
+	end
+	att.Parent = p
+	return p, att
 end
 
 -- ============================================================================
@@ -375,13 +407,51 @@ local function localHasGun()
 end
 
 -- ============================================================================
--- 3. PREDICTED TARGET & LINE-OF-SIGHT SOLVER
+-- 3. 8 MM2 PREDICTION METHODS + ANGLE-AWARE SOLVER + FIXED JUMP OFFSET & LOS
 -- ============================================================================
-local AIM_PART_PRIORITY = {
-	"UpperTorso",
-	"HumanoidRootPart",
-	"Torso",
-	"LowerTorso",
+local Pred = {
+	AIM_PART_PRIORITY = {
+		"UpperTorso",
+		"HumanoidRootPart",
+		"Torso",
+		"Head",
+		"LowerTorso",
+	},
+	AIM_PART_PRIORITY_AIR = {
+		"HumanoidRootPart",
+		"UpperTorso",
+		"Torso",
+		"LowerTorso",
+		"Head",
+	},
+	AIM_PART_PRIORITY_HIGH_ELEV = {
+		"Head",
+		"UpperTorso",
+		"HumanoidRootPart",
+		"Torso",
+		"LowerTorso",
+	},
+	MODES = {
+		"IMM",
+		"Kalman",
+		"Parabolic",
+		"Strafe",
+		"Pursuit",
+		"Angular",
+		"Corner",
+		"Adaptive",
+	},
+	MODE_SET = {
+		IMM = true,
+		Kalman = true,
+		Parabolic = true,
+		Strafe = true,
+		Pursuit = true,
+		Angular = true,
+		Corner = true,
+		Adaptive = true,
+	},
+	IMM_NAMES = { "Parabolic", "Kalman", "Strafe", "Pursuit", "Angular", "Corner", "Adaptive" },
 }
 
 local tracker = {
@@ -389,18 +459,120 @@ local tracker = {
 	char = nil,
 	hrp = nil,
 	hum = nil,
+	lastPos = nil,
+	lastSnapshotPos = nil,
+	lastSnapshotTime = 0,
+	prevSnapPosY = nil,
+	prevSnapTime = 0,
+	measVelY = 0,
+	lastRawVelY = 0,
+	wasAirborne = false,
+	lastAirTransition = 0,
+	smoothPing = 0.09,
+	pingJitter = 0,
+	standingOffset = 3.0,
+	walkCap = 17.5,
+	isAirborne = false,
+	isClimbingOrSwim = false,
+	isStopped = false,
+	predPos = nil,
 	aimPos = nil,
 	aimPart = "UpperTorso",
+	sourcePart = nil,
 	hasLOS = false,
 	innocentBlocked = false,
 	wallbangReady = false,
-	velSampleAt = 0,
-	lastHorizDir = Vector3.zero,
-	lastHorizSpeed = 0,
-	flipDamp = 1,
-	flipUntil = 0,
-	lastGroundedRootY = nil,
-	rootHeightAboveFloor = nil,
+	leadTime = 0.12,
+	effectiveLead = 0.12,
+	predConfidence = 1.0,
+	activeMode = "IMM",
+	frameCount = 0,
+	settledFrames = 0,
+
+	angle = {
+		distXZ = 25,
+		dist3D = 25,
+		elevDeg = 0,
+		heightDiff = 0,
+		crossing = 0,
+		closing = 0,
+		facingMe = 0,
+		angularRate = 0,
+		shooterAirborne = false,
+		shooterVelY = 0,
+		jumpAdjustY = 0,
+		leadScale = 1.0,
+		tag = "STD",
+	},
+
+	kalman = {
+		posXZ = Vector3.zero,
+		velXZ = Vector3.zero,
+		accXZ = Vector3.zero,
+		velY = 0,
+		p00 = 1.0,
+		p01 = 0.0,
+		p02 = 0.0,
+		p11 = 60.0,
+		p12 = 0.0,
+		p22 = 90.0,
+		innovNorm = 0,
+	},
+
+	parabolic = {
+		velXZ = Vector3.zero,
+		velY = 0,
+	},
+
+	strafe = {
+		ring = {},
+		oscScore = 0,
+	},
+
+	pursuit = {
+		chasePlayer = nil,
+		chaseHRP = nil,
+		chaseAlign = 0,
+		chaseVelXZ = Vector3.zero,
+	},
+
+	angular = {
+		omega = 0,
+		omegaDot = 0,
+		vRad = 0,
+		lastShooterPos = nil,
+	},
+
+	corner = {
+		lastDirXZ = Vector3.zero,
+		yawRate = 0,
+		speed = 0,
+	},
+
+	adaptive = {
+		velXZ = Vector3.zero,
+		accXZ = Vector3.zero,
+		reversalDamp = 1.0,
+	},
+
+	imm = {
+		mu = { 0.20, 0.20, 0.14, 0.12, 0.14, 0.08, 0.12 },
+		sharp = { 0, 0, 0, 0, 0, 0, 0 },
+		priorW = { 0.20, 0.18, 0.14, 0.12, 0.14, 0.08, 0.14 },
+		forecasts = {},
+		dominant = "Parabolic",
+	},
+}
+
+local predVisuals = {
+	origin = nil,
+	dot = nil,
+	hl = nil,
+	bbg = nil,
+	label = nil,
+	beam = nil,
+	lastColor = nil,
+	lastText = "",
 }
 
 local mapParams = RaycastParams.new()
@@ -428,6 +600,8 @@ local function refreshWorldFilters()
 	end
 	addWorldExcl(activeGunDrop)
 	addWorldExcl(activeCylinder)
+	addWorldExcl(predVisuals.dot)
+	addWorldExcl(predVisuals.origin)
 	addWorldExcl(shotAdornmentAnchor)
 
 	for _, p in ipairs(Players:GetPlayers()) do
@@ -463,24 +637,20 @@ local function getInnocentParams()
 	return innocentParams
 end
 
-local function getShooterOriginsFast()
+local function getShooterOriginsFast(includeFutureSelf)
 	local ls = ensureLocalState()
 	local n = 0
-	-- Use actual gun handle (or estimated equipped handle pose) instead of 3rd-person camera around tight walls
 	if ls.gunHandle and ls.gunHandle.Parent then
 		n = n + 1
 		originsScratch[n] = ls.gunHandle.Position
-	elseif ls.hrp and ls.hrp.Parent then
-		n = n + 1
-		originsScratch[n] = (ls.hrp.CFrame * CFrame.new(1.25, 0.45, -0.6)).Position
-	end
-	if ls.rightHand and ls.rightHand.Parent then
-		n = n + 1
-		originsScratch[n] = ls.rightHand.Position
 	end
 	if ls.head and ls.head.Parent then
 		n = n + 1
 		originsScratch[n] = ls.head.Position
+	end
+	if n == 0 and ls.rightHand and ls.rightHand.Parent then
+		n = n + 1
+		originsScratch[n] = ls.rightHand.Position
 	end
 	if n == 0 and ls.hrp and ls.hrp.Parent then
 		n = n + 1
@@ -490,6 +660,31 @@ local function getShooterOriginsFast()
 	if n == 0 and cam then
 		n = n + 1
 		originsScratch[n] = cam.CFrame.Position
+	end
+
+	if includeFutureSelf and ls.hrp and ls.hrp.Parent and n > 0 then
+		local myVel = ls.hrp.AssemblyLinearVelocity
+		local myHum = ls.hum
+		local myH = Vector3.new(myVel.X, 0, myVel.Z)
+		local myState = myHum and myHum:GetState()
+		local shooterAir = CONFIG.PredShooterJumpComp and myHum and (
+			myState == Enum.HumanoidStateType.Jumping
+			or myState == Enum.HumanoidStateType.Freefall
+			or (myHum.FloorMaterial == Enum.Material.Air and math.abs(myVel.Y) > 2.5)
+		)
+		if myH.Magnitude > 2.0 or shooterAir then
+			local uplink = math.clamp(tracker.smoothPing * 0.5, 0.02, 0.22)
+			local dy = 0
+			if shooterAir then
+				local uV = uplink * CONFIG.PredShooterFallOriginScale
+				dy = math.clamp(myVel.Y * uV - 0.5 * workspace.Gravity * uV * uV, -8, 8)
+			end
+			local step = Vector3.new(myVel.X * uplink, dy, myVel.Z * uplink)
+			local wallHit = workspace:Raycast(originsScratch[1], step, getMapParams())
+			local futureOrigin = wallHit and (wallHit.Position + wallHit.Normal * 0.6) or (originsScratch[1] + step)
+			table.insert(originsScratch, 1, futureOrigin)
+			n = n + 1
+		end
 	end
 
 	for i = n + 1, #originsScratch do
@@ -510,7 +705,129 @@ local function isLineBlockedByInnocent(origin, targetPos)
 	return workspace:Raycast(origin, targetPos - origin, iParams) ~= nil
 end
 
-local function safeUnitXZ(v)
+function Pred.getActiveMode()
+	local m = CONFIG.PredictionMode
+	if type(m) == "string" and Pred.MODE_SET[m] then
+		return m
+	end
+	return "IMM"
+end
+
+function Pred.ensureVisuals()
+	if not CONFIG.ShowPredictionDot then return end
+	if predVisuals.dot and predVisuals.dot.Parent and predVisuals.origin and predVisuals.origin.Parent then
+		return
+	end
+
+	if predVisuals.dot then predVisuals.dot:Destroy() end
+	if predVisuals.origin then predVisuals.origin:Destroy() end
+
+	local predOrigin, att0 = makeBeamAnchor("ArethusaPredOrigin", "PredAtt0")
+
+	local predDot = Instance.new("Part")
+	predDot.Name = "ArethusaPredDot"
+	predDot.Shape = Enum.PartType.Ball
+	predDot.Material = Enum.Material.Neon
+	predDot.Color = CONFIG.PredReadyColor
+	predDot.Transparency = 1
+	predDot.Size = Vector3.new(0.8, 0.8, 0.8)
+	predDot.Anchored = true
+	predDot.CanCollide = false
+	predDot.CanTouch = false
+	predDot.CanQuery = false
+	predDot.CastShadow = false
+	predDot.Parent = workspace
+
+	local att1 = Instance.new("Attachment")
+	att1.Name = "PredAtt1"
+	att1.Parent = predDot
+
+	local predHL = Instance.new("Highlight")
+	predHL.Name = "ArethusaPredHL"
+	predHL.Adornee = predDot
+	predHL.FillColor = CONFIG.PredReadyColor
+	predHL.OutlineColor = Color3.new(1, 1, 1)
+	predHL.FillTransparency = 0.15
+	predHL.OutlineTransparency = 0
+	predHL.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	predHL.Enabled = false
+	predHL.Parent = predDot
+
+	local predBbg = Instance.new("BillboardGui")
+	predBbg.Name = "ArethusaPredTag"
+	predBbg.Adornee = predDot
+	predBbg.AlwaysOnTop = true
+	predBbg.Size = UDim2.fromOffset(310, 22)
+	predBbg.StudsOffsetWorldSpace = Vector3.new(0, 1.1, 0)
+	predBbg.Enabled = false
+	predBbg.Parent = predDot
+
+	local predLabel = Instance.new("TextLabel")
+	predLabel.Size = UDim2.fromScale(1, 1)
+	predLabel.BackgroundTransparency = 1
+	predLabel.Font = Enum.Font.GothamBold
+	predLabel.TextSize = 13
+	predLabel.TextColor3 = CONFIG.PredReadyColor
+	predLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+	predLabel.TextStrokeTransparency = 0.15
+	predLabel.Text = ""
+	predLabel.Parent = predBbg
+
+	local predBeam = Instance.new("Beam")
+	predBeam.Name = "ArethusaPredBeam"
+	predBeam.Attachment0 = att0
+	predBeam.Attachment1 = att1
+	predBeam.FaceCamera = true
+	predBeam.LightEmission = 1
+	predBeam.Width0 = 0.14
+	predBeam.Width1 = 0.06
+	predBeam.Transparency = NumberSequence.new(0.2)
+	predBeam.Color = ColorSequence.new(CONFIG.PredReadyColor)
+	predBeam.Enabled = false
+	predBeam.Parent = predDot
+
+	predVisuals.origin = predOrigin
+	predVisuals.dot = predDot
+	predVisuals.hl = predHL
+	predVisuals.bbg = predBbg
+	predVisuals.label = predLabel
+	predVisuals.beam = predBeam
+	predVisuals.lastColor = nil
+	predVisuals.lastText = ""
+	filterDirty = true
+end
+
+function Pred.hideVisuals()
+	if predVisuals.dot and predVisuals.dot.Transparency ~= 1 then predVisuals.dot.Transparency = 1 end
+	if predVisuals.hl and predVisuals.hl.Enabled then predVisuals.hl.Enabled = false end
+	if predVisuals.bbg and predVisuals.bbg.Enabled then predVisuals.bbg.Enabled = false end
+	if predVisuals.beam and predVisuals.beam.Enabled then predVisuals.beam.Enabled = false end
+end
+
+function Pred.samplePing()
+	local rttData = nil
+	local ok, rttMs = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	if ok and type(rttMs) == "number" and rttMs > 0 then
+		rttData = math.clamp(rttMs / 1000, 0.015, 0.9)
+	end
+
+	local rttNet = nil
+	local ok2, oneWay = pcall(function()
+		return localPlayer:GetNetworkPing()
+	end)
+	if ok2 and type(oneWay) == "number" and oneWay > 0 then
+		rttNet = math.clamp(oneWay * 2, 0.015, 0.9)
+	end
+
+	if rttData and rttNet then
+		return rttNet * 0.65 + rttData * 0.35
+	end
+	return rttNet or rttData or 0.09
+end
+
+function Pred.safeUnitXZ(v)
 	local hx, hz = v.X, v.Z
 	local m = math.sqrt(hx * hx + hz * hz)
 	if m > 1e-4 then
@@ -519,172 +836,65 @@ local function safeUnitXZ(v)
 	return Vector3.zero, 0
 end
 
-local function getLeadWindowSec()
-	local okPing, ping = pcall(function()
-		return localPlayer:GetNetworkPing()
-	end)
-	local rttSec = (okPing and type(ping) == "number" and ping == ping and ping > 0)
-		and math.clamp(ping, 0, 0.5)
-		or 0.06
-	return rttSec + CONFIG.PredWindupSec
+function Pred.clampVecXZ(v, maxMag)
+	local hx, hz = v.X, v.Z
+	local m = math.sqrt(hx * hx + hz * hz)
+	if m > maxMag and m > 1e-4 then
+		local s = maxMag / m
+		return Vector3.new(hx * s, 0, hz * s)
+	end
+	return Vector3.new(hx, 0, hz)
 end
 
-local function updatePredictionState(murdHRP, murdHum, mParams)
-	local now = os.clock()
-	local dt = (tracker.velSampleAt > 0) and (now - tracker.velSampleAt) or 0
-	if tracker.velSampleAt > 0 and dt < 0.015 then
-		return
-	end
-	tracker.velSampleAt = now
-
-	local vel = murdHRP.AssemblyLinearVelocity
-	local horizDir, horizSpeed = safeUnitXZ(vel)
-
-	if horizSpeed > 1.5 then
-		if tracker.lastHorizSpeed > 1.5 and horizDir:Dot(tracker.lastHorizDir) < CONFIG.PredFlipDotThreshold then
-			tracker.flipDamp = CONFIG.PredFlipDampFactor
-			tracker.flipUntil = now + CONFIG.PredFlipRecoverSec
-		end
-		tracker.lastHorizDir = horizDir
-		tracker.lastHorizSpeed = horizSpeed
-	else
-		if tracker.lastHorizSpeed > 4.0 then
-			tracker.flipDamp = math.min(tracker.flipDamp, 0.45)
-			tracker.flipUntil = math.max(tracker.flipUntil, now + CONFIG.PredFlipRecoverSec * 0.7)
-		end
-		tracker.lastHorizSpeed = horizSpeed
-	end
-
-	if now >= tracker.flipUntil then
-		tracker.flipDamp = math.min(1, tracker.flipDamp + math.max(dt, 0.016) / math.max(0.05, CONFIG.PredFlipRecoverSec))
-	else
-		local rem = (tracker.flipUntil - now) / math.max(0.01, CONFIG.PredFlipRecoverSec)
-		tracker.flipDamp = math.max(CONFIG.PredFlipDampFactor, 1 - (1 - CONFIG.PredFlipDampFactor) * rem)
-	end
-
-	local rootPos = murdHRP.Position
-	local groundRay = workspace:Raycast(rootPos, Vector3.new(0, -4.2, 0), mParams)
-	local nearFloor = (groundRay ~= nil) or (murdHum and murdHum.FloorMaterial ~= Enum.Material.Air)
-	if nearFloor and math.abs(vel.Y) < CONFIG.PredGroundedVelY then
-		tracker.lastGroundedRootY = rootPos.Y
-		if groundRay then
-			tracker.rootHeightAboveFloor = math.clamp(rootPos.Y - groundRay.Position.Y, 1.5, 4.5)
-		end
-	elseif tracker.lastGroundedRootY == nil and groundRay then
-		local hOff = tracker.rootHeightAboveFloor or math.clamp(rootPos.Y - groundRay.Position.Y, 1.5, 4.5)
-		tracker.lastGroundedRootY = groundRay.Position.Y + hOff
-	end
+function Pred.rotateDirYaw(dirXZ, angleRad)
+	local c = math.cos(angleRad)
+	local s = math.sin(angleRad)
+	return Vector3.new(dirXZ.X * c - dirXZ.Z * s, 0, dirXZ.X * s + dirXZ.Z * c)
 end
 
-local function computeTargetLead(murdHRP, murdHum, mParams)
-	if not CONFIG.Prediction then
-		return Vector3.zero
-	end
-
-	local t = getLeadWindowSec()
-	local vel = murdHRP.AssemblyLinearVelocity
-	local rootPos = murdHRP.Position
-
-	-- 1. 3D world-space horizontal lead (angle-invariant, clamped & strafe-flip damped)
-	local leadXZ = Vector3.new(vel.X, 0, vel.Z) * (t * tracker.flipDamp)
-	local leadXZMag = leadXZ.Magnitude
-	if leadXZMag > CONFIG.PredMaxHorizLead then
-		leadXZ = leadXZ * (CONFIG.PredMaxHorizLead / leadXZMag)
-	end
-	if leadXZ.Magnitude > 0.1 then
-		local wallHit = workspace:Raycast(rootPos, leadXZ, mParams)
-		if wallHit then
-			local safeDist = math.max(0, (wallHit.Position - rootPos).Magnitude - 1.0)
-			leadXZ = leadXZ.Unit * safeDist
+function Pred.getExactStandingOffset(hrp, hum)
+	if hrp and hum then
+		if hum.RigType == Enum.HumanoidRigType.R15 or hum.HipHeight > 0.3 then
+			return math.clamp(hum.HipHeight + (hrp.Size.Y * 0.5), 1.6, 5.2)
 		end
+		return math.clamp(2.0 + (hrp.Size.Y * 0.5), 2.2, 4.5)
 	end
-
-	-- 2. Height lead: 0 when grounded on stairs/slopes, gravity parabola + floor clamp when airborne
-	local groundRay = workspace:Raycast(rootPos, Vector3.new(0, -4.2, 0), mParams)
-	local nearFloor = (groundRay ~= nil) or (murdHum and murdHum.FloorMaterial ~= Enum.Material.Air)
-	local isGrounded = nearFloor and (math.abs(vel.Y) < CONFIG.PredGroundedVelY)
-
-	local deltaY = 0
-	if not isGrounded then
-		local predRootY = rootPos.Y + vel.Y * t - 0.5 * CONFIG.PredGravity * (t * t)
-		local predXZOrigin = Vector3.new(rootPos.X + leadXZ.X, math.max(rootPos.Y, predRootY) + 1.0, rootPos.Z + leadXZ.Z)
-		local predFloorHit = workspace:Raycast(predXZOrigin, Vector3.new(0, -60, 0), mParams)
-		local hOffset = tracker.rootHeightAboveFloor or 3.0
-		local minRootY = predFloorHit and math.min(predFloorHit.Position.Y + hOffset, rootPos.Y) or tracker.lastGroundedRootY
-		if minRootY and predRootY < minRootY then
-			predRootY = minRootY
-		end
-		deltaY = predRootY - rootPos.Y
-	end
-
-	return Vector3.new(leadXZ.X, deltaY, leadXZ.Z)
+	return 3.0
 end
 
-local function testPredictedPoint(origin, basePos, leadOffset, params)
-	local predPos = basePos + leadOffset
-	if isClearFromOrigin(origin, predPos, params) then
-		if not isLineBlockedByInnocent(origin, predPos) then
-			return predPos, true, false
-		end
-		return nil, false, true
+function Pred.getDynamicPartPriority()
+	if tracker.isAirborne then
+		return Pred.AIM_PART_PRIORITY_AIR
 	end
-
-	if isClearFromOrigin(origin, basePos, params) then
-		if isLineBlockedByInnocent(origin, basePos) then
-			return nil, false, true
-		end
-		local stepVec = predPos - basePos
-		local stepHit = stepVec.Magnitude > 0.05 and workspace:Raycast(basePos, stepVec, params) or nil
-		if stepHit then
-			local safePt = stepHit.Position - stepVec.Unit * 0.35
-			if (safePt - basePos).Magnitude > 0.2 and isClearFromOrigin(origin, safePt, params) and not isLineBlockedByInnocent(origin, safePt) then
-				return safePt, true, false
-			end
-		end
-		return basePos, true, false
+	if CONFIG.PredAngleSmart and tracker.angle.elevDeg > 18 then
+		return Pred.AIM_PART_PRIORITY_HIGH_ELEV
 	end
-
-	return nil, false, false
+	return Pred.AIM_PART_PRIORITY
 end
 
-local function resolveTargetWithLOS(murdChar, origins, params, mParams, leadOffset, allowCornerSweep)
-	if #origins == 0 then
-		return nil, nil, false, false
+function Pred.resolveTargetWithLOS(murdChar, delta, origins, params, allowCornerSweep)
+	local nOrigins = #origins
+	if nOrigins == 0 then
+		return nil, nil, nil, false, false
 	end
 
-	local origin = origins[1]
+	local ls = ensureLocalState()
+	local checkSecond = (nOrigins >= 2) and (ls.hrp ~= nil)
+		and (Vector3.new(ls.hrp.AssemblyLinearVelocity.X, 0, ls.hrp.AssemblyLinearVelocity.Z).Magnitude > 2.0)
+
+	local priorityList = Pred.getDynamicPartPriority()
 	local sawInnocentBlock = false
-	local murdHRP = tracker.hrp
-	local toMurd = murdHRP and (murdHRP.Position - origin) or Vector3.zero
-	local horizDist = math.sqrt(toMurd.X * toMurd.X + toMurd.Z * toMurd.Z)
-	local isSteepOrClose = (murdHRP ~= nil) and ((math.abs(toMurd.Y) > horizDist * 0.85) or (toMurd.Magnitude < 10))
 
-	for i = 1, #AIM_PART_PRIORITY do
-		local partName = AIM_PART_PRIORITY[i]
+	for i = 1, #priorityList do
+		local partName = priorityList[i]
 		local part = murdChar:FindFirstChild(partName)
 		if part and part:IsA("BasePart") then
-			local resolvedPt, okLOS, hitInnocent = testPredictedPoint(origin, part.Position, leadOffset, params)
-			if okLOS then
-				return resolvedPt, partName, true, false
-			elseif hitInnocent then
-				sawInnocentBlock = true
-			end
-		end
-	end
-
-	if allowCornerSweep and not isSteepOrClose then
-		for _, partName in ipairs({"UpperTorso", "HumanoidRootPart", "Torso"}) do
-			local part = murdChar:FindFirstChild(partName)
-			if part and part:IsA("BasePart") and part.Size.X >= 0.7 then
-				local center = part.Position
-				local rx = part.CFrame.RightVector * (part.Size.X * 0.24)
-				local ry = part.CFrame.UpVector * (part.Size.Y * 0.24)
-				for i = 1, 4 do
-					local off = (i == 1 and rx) or (i == 2 and -rx) or (i == 3 and ry) or -ry
-					local resolvedPt, okLOS, hitInnocent = testPredictedPoint(origin, center + off, leadOffset, params)
-					if okLOS then
-						return resolvedPt, partName, true, false
-					elseif hitInnocent then
+			local pt = part.Position + delta
+			if isClearFromOrigin(origins[1], pt, params) then
+				if (not checkSecond) or isClearFromOrigin(origins[2], pt, params) then
+					if not isLineBlockedByInnocent(origins[1], pt) and ((not checkSecond) or not isLineBlockedByInnocent(origins[2], pt)) then
+						return pt, partName, part, true, false
+					else
 						sawInnocentBlock = true
 					end
 				end
@@ -692,67 +902,1428 @@ local function resolveTargetWithLOS(murdChar, origins, params, mParams, leadOffs
 		end
 	end
 
-	return nil, nil, false, sawInnocentBlock
+	if allowCornerSweep then
+		for _, partName in ipairs({"UpperTorso", "HumanoidRootPart", "Head", "Torso"}) do
+			local part = murdChar:FindFirstChild(partName)
+			if part and part:IsA("BasePart") and part.Size.X >= 0.7 then
+				local center = part.Position + delta
+				local rx = part.CFrame.RightVector * (part.Size.X * 0.24)
+				local ry = part.CFrame.UpVector * (part.Size.Y * 0.24)
+				for i = 1, 4 do
+					local off = (i == 1 and rx) or (i == 2 and -rx) or (i == 3 and ry) or -ry
+					local pt = center + off
+					if isClearFromOrigin(origins[1], pt, params) then
+						if (not checkSecond) or isClearFromOrigin(origins[2], pt, params) then
+							if not isLineBlockedByInnocent(origins[1], pt) and ((not checkSecond) or not isLineBlockedByInnocent(origins[2], pt)) then
+								return pt, partName, part, true, false
+							else
+								sawInnocentBlock = true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return nil, nil, nil, false, sawInnocentBlock
 end
 
-local function solveDirectAim(allowCornerSweep, overrideOrigins)
+function Pred.resetTracker(p, char, hrp, hum, pos)
+	local now = os.clock()
+	local initVel = hrp and hrp.AssemblyLinearVelocity or Vector3.zero
+	local initVelXZ = Pred.clampVecXZ(initVel, CONFIG.PredMaxSpeed)
+	local posXZ = Vector3.new(pos.X, 0, pos.Z)
+	local standOff = Pred.getExactStandingOffset(hrp, hum)
+
+	tracker.player = p
+	tracker.char = char
+	tracker.hrp = hrp
+	tracker.hum = hum
+	tracker.lastPos = pos
+	tracker.lastSnapshotPos = pos
+	tracker.lastSnapshotTime = now
+	tracker.prevSnapPosY = pos.Y
+	tracker.prevSnapTime = now
+	tracker.measVelY = initVel.Y
+	tracker.lastRawVelY = initVel.Y
+	tracker.wasAirborne = false
+	tracker.lastAirTransition = now
+	tracker.standingOffset = standOff
+	tracker.walkCap = hum and math.clamp(hum.WalkSpeed + 1.5, 16, CONFIG.PredMaxSpeed) or 18.5
+	tracker.isAirborne = false
+	tracker.isClimbingOrSwim = false
+	tracker.isStopped = false
+	tracker.frameCount = 0
+	tracker.predPos = pos
+	tracker.aimPos = pos
+	tracker.aimPart = "UpperTorso"
+	tracker.sourcePart = hrp
+	tracker.hasLOS = false
+	tracker.innocentBlocked = false
+	tracker.wallbangReady = false
+	tracker.predConfidence = 0.25
+	tracker.settledFrames = 0
+
+	tracker.angle.distXZ = 25
+	tracker.angle.dist3D = 25
+	tracker.angle.elevDeg = 0
+	tracker.angle.heightDiff = 0
+	tracker.angle.crossing = 0
+	tracker.angle.closing = 0
+	tracker.angle.facingMe = 0
+	tracker.angle.angularRate = 0
+	tracker.angle.shooterAirborne = false
+	tracker.angle.shooterVelY = 0
+	tracker.angle.jumpAdjustY = 0
+	tracker.angle.leadScale = 1.0
+	tracker.angle.tag = "STD"
+
+	local k = tracker.kalman
+	k.posXZ = posXZ
+	k.velXZ = initVelXZ
+	k.accXZ = Vector3.zero
+	k.velY = initVel.Y
+	k.p00 = 1.0
+	k.p01 = 0.0
+	k.p02 = 0.0
+	k.p11 = 60.0
+	k.p12 = 0.0
+	k.p22 = 90.0
+	k.innovNorm = 0
+
+	tracker.parabolic.velXZ = initVelXZ
+	tracker.parabolic.velY = initVel.Y
+
+	tracker.strafe.ring = { { t = now, pos = pos } }
+	tracker.strafe.oscScore = 0
+
+	tracker.pursuit.chasePlayer = nil
+	tracker.pursuit.chaseHRP = nil
+	tracker.pursuit.chaseAlign = 0
+	tracker.pursuit.chaseVelXZ = Vector3.zero
+
+	tracker.angular.omega = 0
+	tracker.angular.omegaDot = 0
+	tracker.angular.vRad = 0
+	tracker.angular.lastShooterPos = nil
+
+	local initDir = Pred.safeUnitXZ(initVelXZ)
+	tracker.corner.lastDirXZ = initDir
+	tracker.corner.yawRate = 0
+	tracker.corner.speed = initVelXZ.Magnitude
+
+	tracker.adaptive.velXZ = initVelXZ
+	tracker.adaptive.accXZ = Vector3.zero
+	tracker.adaptive.reversalDamp = 1.0
+
+	tracker.imm.mu = { 0.20, 0.20, 0.14, 0.12, 0.14, 0.08, 0.12 }
+	tracker.imm.forecasts = {}
+	tracker.imm.dominant = "Parabolic"
+	filterDirty = true
+end
+
+function Pred.stepHorizontalWithWallSlide(startPos, dispXZ, mParams, subSteps)
+	local totalLen = math.sqrt(dispXZ.X * dispXZ.X + dispXZ.Z * dispXZ.Z)
+	if totalLen < 0.02 then
+		return Vector3.new(startPos.X, 0, startPos.Z)
+	end
+
+	local steps = subSteps or 2
+	local stepVec = dispXZ / steps
+	local curPos = Vector3.new(startPos.X, startPos.Y, startPos.Z)
+
+	for _ = 1, steps do
+		local remLen = math.sqrt(stepVec.X * stepVec.X + stepVec.Z * stepVec.Z)
+		if remLen < 0.02 then break end
+
+		local hit = workspace:Raycast(curPos, stepVec, mParams)
+		if not hit then
+			hit = workspace:Raycast(curPos + Vector3.new(0, 1.15, 0), stepVec, mParams)
+		end
+
+		if hit then
+			local handledSlope = false
+			if hit.Normal.Y >= 0.50 then
+				local headClear = workspace:Raycast(curPos + Vector3.new(0, 2.2, 0), stepVec, mParams)
+				if not headClear or headClear.Normal.Y >= 0.50 then
+					local climbY = math.max(curPos.Y, hit.Position.Y + tracker.standingOffset)
+					curPos = Vector3.new(curPos.X + stepVec.X, climbY, curPos.Z + stepVec.Z)
+					handledSlope = true
+				else
+					hit = headClear
+				end
+			end
+			if not handledSlope then
+				local hitDist = (Vector3.new(hit.Position.X, 0, hit.Position.Z) - Vector3.new(curPos.X, 0, curPos.Z)).Magnitude
+				local nFlat, nMag = Pred.safeUnitXZ(hit.Normal)
+				local safeStop = math.max(0, hitDist - 1.02)
+				local stepDir = stepVec / remLen
+				local slidPos = Vector3.new(
+					curPos.X + stepDir.X * safeStop + nFlat.X * 0.05,
+					curPos.Y,
+					curPos.Z + stepDir.Z * safeStop + nFlat.Z * 0.05
+				)
+
+				local leftover = math.max(0, remLen - safeStop)
+				if nMag > 0.05 and leftover > 0.04 then
+					local remVec = stepDir * leftover
+					local slideVec = remVec - nFlat * remVec:Dot(nFlat)
+					local slideLen = slideVec.Magnitude
+					if slideLen > 0.03 then
+						local slideRay = slideVec * 0.92
+						local hit2 = workspace:Raycast(slidPos, slideRay, mParams)
+						if hit2 then
+							local d2 = math.max(0, (Vector3.new(hit2.Position.X, 0, hit2.Position.Z) - Vector3.new(slidPos.X, 0, slidPos.Z)).Magnitude - 1.02)
+							local slideU = slideVec / slideLen
+							curPos = Vector3.new(slidPos.X + slideU.X * d2, curPos.Y, slidPos.Z + slideU.Z * d2)
+						else
+							curPos = Vector3.new(slidPos.X + slideRay.X, curPos.Y, slidPos.Z + slideRay.Z)
+						end
+					else
+						curPos = slidPos
+					end
+				else
+					curPos = slidPos
+				end
+			end
+		else
+			curPos = Vector3.new(curPos.X + stepVec.X, curPos.Y, curPos.Z + stepVec.Z)
+		end
+	end
+
+	return Vector3.new(curPos.X, 0, curPos.Z)
+end
+
+function Pred.solveVertical(startPos, destXZ, velY, t, mParams)
+	local g = workspace.Gravity
+	local stand = tracker.standingOffset
+
+	if tracker.isClimbingOrSwim then
+		return Vector3.new(destXZ.X, startPos.Y + velY * t, destXZ.Z)
+	end
+
+	if tracker.isAirborne then
+		local maxUpVel = 64
+		if tracker.hum then
+			if tracker.hum.UseJumpPower then
+				maxUpVel = math.max(60, tracker.hum.JumpPower + 10)
+			else
+				maxUpVel = math.max(60, math.sqrt(2 * g * tracker.hum.JumpHeight) + 10)
+			end
+		end
+		local effVelY = math.clamp(velY, -260, maxUpVel)
+		local y = startPos.Y + effVelY * t - 0.5 * g * t * t
+
+		local apexY = (effVelY > 0) and (startPos.Y + (effVelY * effVelY) / (2 * g)) or startPos.Y
+		local ceilCapY = math.max(startPos.Y, apexY) + 1.1
+		if effVelY > 1.5 then
+			local riseTime = math.min(t, effVelY / g)
+			local riseDelta = effVelY * riseTime - 0.5 * g * riseTime * riseTime
+			local ceilHit = workspace:Raycast(startPos, Vector3.new(0, riseDelta + 2.6, 0), mParams)
+			if ceilHit then
+				local maxY = math.max(startPos.Y - 0.5, ceilHit.Position.Y - 2.35)
+				ceilCapY = math.min(ceilCapY, ceilHit.Position.Y - 0.35)
+				apexY = math.min(apexY, maxY)
+				if y > maxY then
+					y = maxY
+				end
+				local dCeil = math.max(0, maxY - startPos.Y)
+				local disc = math.max(0, effVelY * effVelY - 2 * g * dCeil)
+				local tHitCeil = math.max(0, (effVelY - math.sqrt(disc)) / g)
+				if t > tHitCeil then
+					local remT = t - tHitCeil
+					y = maxY - 0.5 * g * remT * remT
+				end
+			end
+		else
+			local overheadHit = workspace:Raycast(startPos, Vector3.new(0, 4.0, 0), mParams)
+			if overheadHit then
+				ceilCapY = math.min(ceilCapY, overheadHit.Position.Y - 0.35)
+			end
+		end
+
+		-- Cast downward from below chest level when descending so adjacent crates/walls never snap target upward
+		local probeY
+		if effVelY > 1.5 then
+			probeY = math.min(math.max(startPos.Y, y) + 0.65, ceilCapY)
+		else
+			probeY = math.min(startPos.Y - math.max(0.2, stand - 1.35), ceilCapY)
+		end
+		local probeOrigin = Vector3.new(destXZ.X, probeY, destXZ.Z)
+		local floorHit = workspace:Raycast(probeOrigin, VEC_DOWN_120, mParams)
+		if floorHit then
+			local groundY = floorHit.Position.Y + stand
+			local dh = startPos.Y - groundY
+			if dh >= -0.05 then
+				if dh <= 0.05 and effVelY <= 0 then
+					y = groundY
+				else
+					local tLand = (effVelY + math.sqrt(math.max(0, effVelY * effVelY + 2 * g * dh))) / g
+					if t >= tLand or y < groundY then
+						y = groundY
+					end
+				end
+			elseif effVelY > 0 and groundY <= (apexY + 0.45) then
+				local disc = effVelY * effVelY + 2 * g * dh
+				if disc >= 0 then
+					local tLand = (effVelY + math.sqrt(disc)) / g
+					if t >= tLand and (groundY - startPos.Y) <= 8.5 then
+						y = math.max(y, groundY)
+					end
+				end
+			elseif effVelY <= 0 and y < groundY and (groundY - startPos.Y) <= 0.95 then
+				y = groundY
+			end
+		end
+		return Vector3.new(destXZ.X, y, destXZ.Z)
+	end
+
+	local dx = destXZ.X - startPos.X
+	local dz = destXZ.Z - startPos.Z
+	local horizDist = math.sqrt(dx * dx + dz * dz)
+	if horizDist < 0.02 then
+		local groundCheck = workspace:Raycast(Vector3.new(startPos.X, startPos.Y + 1.5, startPos.Z), VEC_DOWN_10, mParams)
+		if groundCheck then
+			local gY = groundCheck.Position.Y + stand
+			if math.abs(gY - startPos.Y) <= 0.8 then
+				return Vector3.new(startPos.X, gY, startPos.Z)
+			end
+		end
+		return Vector3.new(startPos.X, startPos.Y, startPos.Z)
+	end
+
+	local topOffset = 3.2
+	local lowCeil = workspace:Raycast(startPos, Vector3.new(0, topOffset, 0), mParams)
+	if lowCeil then
+		topOffset = math.max(0.25, (lowCeil.Position.Y - startPos.Y) - 0.2)
+	end
+	local midHit = workspace:Raycast(Vector3.new(0.5 * (startPos.X + destXZ.X), startPos.Y + topOffset, 0.5 * (startPos.Z + destXZ.Z)), VEC_DOWN_10, mParams)
+	local destHit = workspace:Raycast(Vector3.new(destXZ.X, startPos.Y + topOffset, destXZ.Z), VEC_DOWN_50, mParams)
+	local minDropY = startPos.Y + math.min(0, velY) * t - 0.5 * g * t * t
+
+	if destHit then
+		local targetGroundY = destHit.Position.Y + stand
+		local diff = targetGroundY - startPos.Y
+		if diff > 0 and diff <= 3.1 then
+			local midDiff = midHit and ((midHit.Position.Y + stand) - startPos.Y) or diff
+			local maxClimb = math.max(1.2, horizDist * 1.15)
+			if midDiff >= -0.8 and midDiff <= (diff + 0.65) then
+				return Vector3.new(destXZ.X, startPos.Y + math.min(diff, maxClimb), destXZ.Z)
+			end
+			return Vector3.new(destXZ.X, startPos.Y, destXZ.Z)
+		elseif diff <= 0 and diff >= -2.6 then
+			return Vector3.new(destXZ.X, math.max(targetGroundY, minDropY), destXZ.Z)
+		end
+	end
+
+	-- Walking/running off a ledge: multi-point floor-edge detection before gravity drop begins
+	local fEdge = 0
+	for _, frac in ipairs({ 0.20, 0.45, 0.70, 0.88 }) do
+		local pHit = workspace:Raycast(Vector3.new(startPos.X + dx * frac, startPos.Y + topOffset, startPos.Z + dz * frac), VEC_DOWN_10, mParams)
+		if pHit and ((pHit.Position.Y + stand) - startPos.Y) >= -2.2 then
+			fEdge = frac
+		else
+			break
+		end
+	end
+	local tFall = t * (1 - fEdge)
+	local dropY = startPos.Y + math.min(0, velY) * tFall - 0.5 * g * tFall * tFall
+	if destHit then
+		return Vector3.new(destXZ.X, math.max(destHit.Position.Y + stand, dropY), destXZ.Z)
+	end
+	return Vector3.new(destXZ.X, dropY, destXZ.Z)
+end
+
+function Pred.computeAngleProfile(shooterPos, murdPos, murdVelXZ, murdLookXZ)
+	local prof = tracker.angle
+	if not shooterPos then
+		prof.leadScale = 1.0
+		prof.jumpAdjustY = 0
+		prof.shooterAirborne = false
+		prof.shooterVelY = 0
+		prof.heightDiff = 0
+		prof.tag = "STD"
+		return prof
+	end
+
+	local delta = murdPos - shooterPos
+	local dist3D = delta.Magnitude
+	local losDirXZ, distXZ = Pred.safeUnitXZ(delta)
+	local velDirXZ, speedXZ = Pred.safeUnitXZ(murdVelXZ)
+	local lookDirXZ = Pred.safeUnitXZ(murdLookXZ)
+
+	prof.distXZ = distXZ
+	prof.dist3D = dist3D
+	prof.elevDeg = (distXZ > 0.25) and math.deg(math.atan2(delta.Y, distXZ)) or 0
+	prof.heightDiff = -delta.Y
+
+	local shooterAir = false
+	local shooterVy = 0
+	if not peekShooterPosOverride then
+		local ls = ensureLocalState()
+		if ls.hrp and ls.hrp.Parent and ls.hum and ls.hum.Parent then
+			shooterVy = ls.hrp.AssemblyLinearVelocity.Y
+			local sState = ls.hum:GetState()
+			if sState == Enum.HumanoidStateType.Jumping
+				or sState == Enum.HumanoidStateType.Freefall
+				or (ls.hum.FloorMaterial == Enum.Material.Air and math.abs(shooterVy) > 2.5)
+			then
+				shooterAir = true
+			end
+		end
+	end
+	prof.shooterAirborne = shooterAir
+	prof.shooterVelY = shooterVy
+
+	if distXZ > 0.5 then
+		local invDir = -losDirXZ
+		prof.facingMe = (lookDirXZ.Magnitude > 0.5) and lookDirXZ:Dot(invDir) or 0
+	else
+		prof.facingMe = 0
+	end
+
+	if distXZ > 0.5 and speedXZ > 0.8 then
+		local dot = math.clamp(losDirXZ:Dot(velDirXZ), -1, 1)
+		local crossY = losDirXZ.X * velDirXZ.Z - losDirXZ.Z * velDirXZ.X
+		prof.crossing = math.abs(crossY)
+		prof.closing = -dot
+		prof.angularRate = (speedXZ * crossY) / math.max(4.0, distXZ)
+	else
+		prof.crossing = 0
+		prof.closing = 0
+		prof.angularRate = 0
+	end
+
+	local scale = 1.0
+	local tag = "STD"
+	local jumpAdjustY = 0
+
+	if CONFIG.PredAngleSmart then
+		if shooterAir then
+			tag = "JUMP"
+		elseif tracker.isAirborne then
+			tag = (tracker.kalman.velY < -6) and "FALL" or "AIR"
+		elseif prof.elevDeg < -14 then
+			tag = "ABOVE"
+		elseif prof.elevDeg > 18 then
+			tag = "BELOW"
+		elseif math.abs(prof.angularRate) > 0.42 and distXZ < 34 then
+			tag = "ORBIT"
+		elseif prof.crossing > 0.72 then
+			tag = "CROSS"
+		elseif prof.closing > 0.65 then
+			tag = "RUSH"
+		elseif prof.closing < -0.65 then
+			tag = "AWAY"
+		end
+
+		local crossBoost = math.clamp((distXZ - 14) / 55, 0, 0.08) * prof.crossing
+		local rushTrim = math.clamp((26 - distXZ) / 24, 0, 0.18) * math.max(0, prof.closing)
+		local awayTrim = 0.045 * math.max(0, -prof.closing)
+		local orbitBoost = math.clamp((math.abs(prof.angularRate) - 0.35) * 0.08, 0, 0.06)
+		local strafeDamp = (tracker.strafe.oscScore > 0.35)
+			and (0.12 * tracker.strafe.oscScore * (0.4 + 0.6 * math.max(0, prof.facingMe)))
+			or 0
+		scale = scale + crossBoost + orbitBoost - rushTrim - awayTrim - strafeDamp
+
+		if prof.elevDeg < -14 then
+			scale = scale + 0.025 * math.clamp((-prof.elevDeg - 14) / 30, 0, 1)
+		elseif prof.elevDeg > 18 then
+			scale = scale + 0.030 * math.clamp((prof.elevDeg - 18) / 30, 0, 1)
+		end
+
+		if tracker.isAirborne then
+			scale = scale + 0.03 * prof.crossing
+			if tracker.kalman.velY < -35 then
+				scale = scale - 0.03
+			end
+		end
+	end
+
+	if CONFIG.PredShooterJumpComp and (shooterAir or prof.heightDiff > 2.0) then
+		local downRatio = math.clamp(-prof.elevDeg / 45, 0, 1)
+		local heightFactor = math.clamp(prof.heightDiff / 14, 0, 1)
+		local jumpFactor = shooterAir and (0.50 + 0.40 * math.clamp(math.abs(shooterVy) / 45, 0, 1)) or 0
+		local distFactor = math.clamp(dist3D / 36, 0.25, 1.0)
+		local velComp = shooterAir and (
+			(shooterVy < -3 and math.clamp((-shooterVy) * 0.006, 0, 0.20))
+			or (shooterVy > 3 and math.clamp(shooterVy * 0.004, 0, 0.14))
+			or 0
+		) or 0
+		local rawBias = math.clamp(
+			CONFIG.PredShooterJumpBias * math.max(jumpFactor, 0.75 * math.max(downRatio, heightFactor)) * distFactor + velComp,
+			0,
+			0.65
+		)
+		-- Keep airborne targets centered on torso/HRP for maximum vertical fall/jump margin
+		if tracker.isAirborne then
+			jumpAdjustY = (tracker.kalman.velY < -12) and 0 or math.min(rawBias, 0.18)
+		else
+			jumpAdjustY = rawBias
+		end
+		if shooterAir then
+			scale = scale + 0.02
+		end
+	end
+
+	prof.jumpAdjustY = jumpAdjustY
+	prof.leadScale = math.clamp(scale, 0.72, 1.14)
+	prof.tag = tag
+	return prof
+end
+
+function Pred.updateKalman(pos, rawVelXZ, rawVelY, dt, isPacketStall, murdHum, measVy, hasFreshMeasVy, hasNewVelSample, justLaunchedJump)
+	local k = tracker.kalman
+	local tau = 0.15
+	local sigmaA2 = 85.0
+	local phi = math.exp(-dt / tau)
+	local dt2 = 0.5 * dt * dt
+	local posXZ = Vector3.new(pos.X, 0, pos.Z)
+	local cap = tracker.walkCap
+
+	local xp = k.posXZ + k.velXZ * dt + k.accXZ * dt2
+	local vp = k.velXZ + k.accXZ * dt
+	local ap = k.accXZ * phi
+
+	local a00 = k.p00 + k.p01 * dt + k.p02 * dt2
+	local a01 = k.p01 + k.p11 * dt + k.p12 * dt2
+	local a02 = k.p02 + k.p12 * dt + k.p22 * dt2
+	local a11 = k.p11 + k.p12 * dt
+	local a12 = k.p12 + k.p22 * dt
+
+	local q22 = sigmaA2 * (1 - phi * phi)
+	local q11 = 0.5 * q22 * dt * dt + 0.08 * dt
+	local q12 = 0.5 * q22 * dt
+	local q00 = 0.25 * q22 * dt2 * dt2 + 1e-4 * dt
+	local q01 = 0.5 * q22 * dt2 * dt
+	local q02 = 0.5 * q22 * dt2
+
+	local pp00 = a00 + a01 * dt + a02 * dt2 + q00
+	local pp01 = a01 + a02 * dt + q01
+	local pp02 = a02 * phi + q02
+	local pp11 = a11 + a12 * dt + q11
+	local pp12 = a12 * phi + q12
+	local pp22 = k.p22 * phi * phi + q22
+
+	local R = 0.04 + (tracker.pingJitter * 4.0) ^ 2 + (isPacketStall and 1.5 or 0)
+	local innov = posXZ - xp
+	local innovMag = innov.Magnitude
+	local S = pp00 + R
+	local normInnov = innovMag / math.sqrt(math.max(S, 1e-5))
+	k.innovNorm = normInnov
+
+	if normInnov > 3.5 then
+		R = R * 3.5
+		S = pp00 + R
+	end
+
+	local k0 = pp00 / S
+	local k1 = pp01 / S
+	local k2 = pp02 / S
+
+	k.posXZ = xp + innov * k0
+	k.velXZ = Pred.clampVecXZ(vp + innov * k1, cap)
+	k.accXZ = Pred.clampVecXZ(ap + innov * k2, 18)
+
+	k.p00 = math.max(1e-6, (1 - k0) * pp00)
+	k.p01 = (1 - k0) * pp01
+	k.p02 = (1 - k0) * pp02
+	k.p11 = math.max(1e-6, pp11 - k1 * pp01)
+	k.p12 = pp12 - k1 * pp02
+	k.p22 = math.max(1e-4, pp22 - k2 * pp02)
+
+	local mdDir, mdMag = Pred.safeUnitXZ(murdHum.MoveDirection)
+	if mdMag > 0.1 and not tracker.isAirborne then
+		local intentVel = mdDir * math.clamp(murdHum.WalkSpeed, 14, cap)
+		local fusedRaw = Pred.clampVecXZ(rawVelXZ * 0.60 + intentVel * 0.40, cap)
+		k.velXZ = Pred.clampVecXZ(k.velXZ:Lerp(fusedRaw, 0.45), cap)
+	elseif rawVelXZ.Magnitude < 1.1 and mdMag < 0.1 and not tracker.isAirborne then
+		k.velXZ = Vector3.zero
+		k.accXZ = Vector3.zero
+	elseif isPacketStall and rawVelXZ.Magnitude > 2.5 then
+		k.velXZ = k.velXZ:Lerp(Pred.clampVecXZ(rawVelXZ, cap), 0.45)
+	end
+
+	if tracker.isAirborne then
+		local predVy = math.clamp(k.velY - workspace.Gravity * dt, -260, 120)
+		local clampedRawY = math.clamp(rawVelY, -260, 120)
+		if justLaunchedJump then
+			local jumpV = clampedRawY
+			if jumpV < 18 and murdHum then
+				jumpV = murdHum.UseJumpPower and murdHum.JumpPower or math.sqrt(2 * workspace.Gravity * murdHum.JumpHeight)
+			end
+			k.velY = math.clamp(jumpV, 12, 120)
+		elseif hasFreshMeasVy or hasNewVelSample then
+			local obsVy = clampedRawY
+			if hasFreshMeasVy then
+				if math.abs(measVy - clampedRawY) < 28 then
+					obsVy = clampedRawY * 0.58 + measVy * 0.42
+				elseif math.abs(measVy - predVy) < math.abs(clampedRawY - predVy) then
+					obsVy = measVy
+				end
+			end
+			if (obsVy > 18 and k.velY < 8) or math.abs(obsVy - predVy) > 16 then
+				k.velY = obsVy
+			else
+				k.velY = math.clamp(predVy + (obsVy - predVy) * 0.68, -260, 120)
+			end
+		else
+			k.velY = predVy
+		end
+	else
+		local yAlpha = 1 - math.exp(-dt * 24)
+		k.velY = k.velY + (rawVelY - k.velY) * yAlpha
+	end
+end
+
+function Pred.forecastKalmanXZ(pos, t)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, 0, pos.Z)
+	end
+	local k = tracker.kalman
+	local dispXZ = k.velXZ * t + k.accXZ * (0.12 * t * t)
+	local clampedDisp = Pred.clampVecXZ(dispXZ, tracker.walkCap * t)
+	return Vector3.new(pos.X + clampedDisp.X, 0, pos.Z + clampedDisp.Z)
+end
+
+function Pred.updateParabolic(murdHum, rawVel, dt, isPacketStall, measVy, hasFreshMeasVy, hasNewVelSample, justLaunchedJump)
+	local pState = tracker.parabolic
+	local cap = tracker.walkCap
+	local rawXZ = Vector3.new(rawVel.X, 0, rawVel.Z)
+	local rawDir, rawSpd = Pred.safeUnitXZ(rawXZ)
+	local mdDir, mdMag = Pred.safeUnitXZ(murdHum.MoveDirection)
+	local walkSpd = math.clamp(murdHum.WalkSpeed, 14, cap)
+
+	local fusedXZ
+	if tracker.isAirborne then
+		if mdMag > 0.1 and rawSpd > 1.5 then
+			local align = rawDir:Dot(mdDir)
+			if align < 0.45 then
+				local intentXZ = mdDir * math.max(rawSpd * 0.85, walkSpd * 0.80)
+				fusedXZ = rawXZ * 0.68 + intentXZ * 0.32
+			else
+				fusedXZ = rawXZ * 0.86 + (mdDir * math.max(rawSpd, walkSpd * 0.94)) * 0.14
+			end
+		elseif mdMag > 0.1 and rawSpd <= 1.5 then
+			fusedXZ = rawXZ * 0.45 + (mdDir * walkSpd * 0.65) * 0.55
+		else
+			fusedXZ = rawXZ
+		end
+	elseif mdMag > 0.1 then
+		local intentXZ = mdDir * math.max(rawSpd, walkSpd * 0.96)
+		if rawSpd < 2.0 then
+			fusedXZ = rawXZ * 0.25 + intentXZ * 0.75
+		else
+			local align = rawDir:Dot(mdDir)
+			if align < 0.55 then
+				fusedXZ = rawXZ * 0.40 + intentXZ * 0.60
+			else
+				fusedXZ = rawXZ * 0.72 + intentXZ * 0.28
+			end
+		end
+	elseif rawSpd < 1.8 then
+		fusedXZ = Vector3.zero
+	else
+		fusedXZ = rawXZ
+	end
+
+	pState.velXZ = Pred.clampVecXZ(fusedXZ, cap)
+	if tracker.isAirborne then
+		local predVy = math.clamp(pState.velY - workspace.Gravity * (dt or (1 / 60)), -260, 120)
+		local clampedRawY = math.clamp(rawVel.Y, -260, 120)
+		if justLaunchedJump then
+			local jumpV = clampedRawY
+			if jumpV < 18 and murdHum then
+				jumpV = murdHum.UseJumpPower and murdHum.JumpPower or math.sqrt(2 * workspace.Gravity * murdHum.JumpHeight)
+			end
+			pState.velY = math.clamp(jumpV, 12, 120)
+		elseif hasFreshMeasVy or hasNewVelSample then
+			if hasFreshMeasVy and math.abs(measVy - clampedRawY) < 24 then
+				pState.velY = math.clamp(clampedRawY * 0.60 + measVy * 0.40, -260, 120)
+			else
+				pState.velY = clampedRawY
+			end
+		else
+			pState.velY = predVy
+		end
+	else
+		pState.velY = math.clamp(rawVel.Y, -260, 120)
+	end
+end
+
+function Pred.forecastParabolicXZ(pos, t)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, 0, pos.Z)
+	end
+	local disp = Pred.clampVecXZ(tracker.parabolic.velXZ * t, tracker.walkCap * t)
+	return Vector3.new(pos.X + disp.X, 0, pos.Z + disp.Z)
+end
+
+function Pred.updateStrafe(now, pos)
+	local ring = tracker.strafe.ring
+	table.insert(ring, { t = now, pos = pos })
+	while #ring > 3 and (now - ring[2].t) > CONFIG.PredStrafeWindow do
+		table.remove(ring, 1)
+	end
+	if #ring > 40 then
+		table.remove(ring, 1)
+	end
+end
+
+function Pred.forecastStrafeXZ(pos, t, shooterPos)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, 0, pos.Z)
+	end
+	local ring = tracker.strafe.ring
+	local n = #ring
+	local baseVelXZ = tracker.parabolic.velXZ
+	if baseVelXZ.Magnitude < 0.5 then
+		baseVelXZ = tracker.kalman.velXZ
+	end
+
+	if n < 4 or (ring[n].t - ring[1].t) < 0.10 then
+		tracker.strafe.oscScore = 0
+		local d = Pred.clampVecXZ(baseVelXZ * t, tracker.walkCap * t)
+		return Vector3.new(pos.X + d.X, 0, pos.Z + d.Z)
+	end
+
+	local radDir = Vector3.zero
+	if shooterPos then
+		radDir = Pred.safeUnitXZ(pos - shooterPos)
+	end
+	if radDir.Magnitude < 0.5 and tracker.hrp then
+		radDir = Pred.safeUnitXZ(tracker.hrp.CFrame.LookVector)
+	end
+	if radDir.Magnitude < 0.5 then
+		radDir = Vector3.new(0, 0, -1)
+	end
+	local latDir = Vector3.new(-radDir.Z, 0, radDir.X)
+
+	local latMin = math.huge
+	local latMax = -math.huge
+	local sumLatEarly, nEarly = 0, 0
+	local sumLatLate, nLate = 0, 0
+	local midT = 0.5 * (ring[1].t + ring[n].t)
+
+	for i = 1, n do
+		local p = ring[i].pos
+		local l = p.X * latDir.X + p.Z * latDir.Z
+		if l < latMin then latMin = l end
+		if l > latMax then latMax = l end
+		if ring[i].t <= midT then
+			sumLatEarly = sumLatEarly + l
+			nEarly = nEarly + 1
+		else
+			sumLatLate = sumLatLate + l
+			nLate = nLate + 1
+		end
+	end
+
+	local latMid = 0.5 * (latMin + latMax)
+	local amp = 0.5 * (latMax - latMin)
+	local latNow = pos.X * latDir.X + pos.Z * latDir.Z
+	local radNow = pos.X * radDir.X + pos.Z * radDir.Z
+
+	local radIdx = 1
+	for i = n - 1, 1, -1 do
+		if (ring[n].t - ring[i].t) >= 0.11 or i == 1 then
+			radIdx = i
+			break
+		end
+	end
+	local radDt = math.max(0.02, ring[n].t - ring[radIdx].t)
+	local radRef = ring[radIdx].pos.X * radDir.X + ring[radIdx].pos.Z * radDir.Z
+	local vRad = math.clamp((radNow - radRef) / radDt, -tracker.walkCap, tracker.walkCap)
+
+	local reversals = 0
+	local lastSign = 0
+	local lastRevTime = -1
+	local firstRevTime, latestRevTime = nil, nil
+	local i = 1
+	while i < n do
+		local j = i + 1
+		while j < n and (ring[j].t - ring[i].t) < 0.035 do
+			j = j + 1
+		end
+		local segDt = ring[j].t - ring[i].t
+		if segDt >= 0.02 then
+			local pi = ring[i].pos
+			local pj = ring[j].pos
+			local li = pi.X * latDir.X + pi.Z * latDir.Z
+			local lj = pj.X * latDir.X + pj.Z * latDir.Z
+			local vLatSeg = (lj - li) / segDt
+			local s = (vLatSeg > 2.2) and 1 or ((vLatSeg < -2.2) and -1 or 0)
+			if s ~= 0 then
+				if lastSign ~= 0 and s ~= lastSign and (ring[j].t - lastRevTime) > 0.045 then
+					reversals = reversals + 1
+					if not firstRevTime then firstRevTime = ring[j].t end
+					latestRevTime = ring[j].t
+					lastRevTime = ring[j].t
+				elseif lastSign == 0 then
+					lastRevTime = ring[j].t
+				end
+				lastSign = s
+			end
+		end
+		i = j
+	end
+
+	local oscScore = math.clamp(reversals * 0.42 + ((reversals >= 1 and amp > 0.7) and 0.25 or 0), 0, 1)
+	tracker.strafe.oscScore = oscScore
+
+	local vLatNow = baseVelXZ.X * latDir.X + baseVelXZ.Z * latDir.Z
+	local latDisp
+	if reversals >= 1 and amp >= 0.55 then
+		local omega = 8.0
+		if reversals >= 2 and firstRevTime and latestRevTime and latestRevTime > firstRevTime then
+			local avgHalfP = (latestRevTime - firstRevTime) / (reversals - 1)
+			omega = math.clamp(math.pi / math.max(0.08, avgHalfP), 3.8, 16.0)
+		end
+
+		local vLatDrift = 0
+		if nEarly > 0 and nLate > 0 then
+			local halfDt = math.max(0.12, 0.5 * (ring[n].t - ring[1].t))
+			vLatDrift = math.clamp(((sumLatLate / nLate) - (sumLatEarly / nEarly)) / halfDt, -10, 10)
+		end
+
+		local zetaBase = (reversals >= 2) and 0.18 or 0.48
+		local phaseUncert = 0.30 * math.clamp((omega * t - 1.1) / 1.8, 0, 1)
+		local damp = math.exp(-(zetaBase + phaseUncert) * omega * t)
+		local d0 = latNow - latMid
+		local vRel = vLatNow - vLatDrift
+		local latPred = latMid + vLatDrift * t + damp * (d0 * math.cos(omega * t) + (vRel / omega) * math.sin(omega * t))
+		local loBound = latMin + math.min(0, vLatDrift * t * 0.4)
+		local hiBound = latMax + math.max(0, vLatDrift * t * 0.4)
+		latPred = math.clamp(latPred, loBound, hiBound)
+		latDisp = latPred - latNow
+	else
+		latDisp = vLatNow * t
+	end
+
+	local dispXZ = Pred.clampVecXZ(radDir * (vRad * t) + latDir * latDisp, tracker.walkCap * t)
+	return Vector3.new(pos.X + dispXZ.X, 0, pos.Z + dispXZ.Z)
+end
+
+function Pred.updatePursuit(murd, murdPos, murdVelXZ, murdLook)
+	local pState = tracker.pursuit
+	local velDir, speed = Pred.safeUnitXZ(murdVelXZ)
+	local lookDir = Pred.safeUnitXZ(murdLook)
+	local bestScore = 0
+	local bestPlayer, bestHRP, bestAlign, bestVelXZ = nil, nil, 0, Vector3.zero
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= murd and isAlive(p) and p.Character then
+			local pHRP = p.Character:FindFirstChild("HumanoidRootPart")
+			if pHRP and pHRP:IsA("BasePart") then
+				local delta = pHRP.Position - murdPos
+				local dirXZ, distXZ = Pred.safeUnitXZ(delta)
+				if distXZ >= 1.5 and distXZ <= 85 then
+					local alignVel = (speed > 2.0) and velDir:Dot(dirXZ) or 0
+					local alignLook = lookDir:Dot(dirXZ)
+					local align = math.max(alignVel, alignLook * 0.85)
+					if align > 0.38 then
+						local roleBonus = hasTool(p, "Gun") and 1.35 or 1.0
+						local score = (align ^ 1.5) * roleBonus / (1 + distXZ / 22)
+						if score > bestScore then
+							bestScore = score
+							bestPlayer = p
+							bestHRP = pHRP
+							bestAlign = align
+							local pv = pHRP.AssemblyLinearVelocity
+							bestVelXZ = Vector3.new(pv.X, 0, pv.Z)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	pState.chasePlayer = bestPlayer
+	pState.chaseHRP = bestHRP
+	pState.chaseAlign = bestAlign
+	pState.chaseVelXZ = bestVelXZ
+end
+
+function Pred.forecastPursuitPath(pos, t, mParams, subSteps)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, pos.Y, pos.Z)
+	end
+	local velXZ = tracker.parabolic.velXZ
+	if velXZ.Magnitude < 0.5 then
+		velXZ = tracker.kalman.velXZ
+	end
+	local dirH, speedH = Pred.safeUnitXZ(velXZ)
+	if speedH < 0.8 then
+		return Vector3.new(pos.X, pos.Y, pos.Z)
+	end
+
+	local pState = tracker.pursuit
+	local chasePosFuture = nil
+	if pState.chaseHRP and pState.chaseHRP.Parent then
+		local cp = pState.chaseHRP.Position
+		chasePosFuture = Vector3.new(cp.X, 0, cp.Z) + pState.chaseVelXZ * (t * 0.60)
+	end
+
+	local steps = subSteps or 4
+	local dtStep = t / steps
+	local curPos = Vector3.new(pos.X, pos.Y, pos.Z)
+	local curSpeed = math.min(speedH, tracker.walkCap)
+
+	for _ = 1, steps do
+		if chasePosFuture then
+			local toVictim = chasePosFuture - Vector3.new(curPos.X, 0, curPos.Z)
+			local vDir, vDist = Pred.safeUnitXZ(toVictim)
+			if vDist <= 2.6 then
+				curSpeed = curSpeed * 0.35
+			elseif vDist > 2.6 then
+				local dot = math.clamp(dirH:Dot(vDir), -1, 1)
+				local crossY = dirH.X * vDir.Z - dirH.Z * vDir.X
+				local ang = math.atan2(crossY, dot)
+				local maxTurn = 5.5 * dtStep * math.clamp(pState.chaseAlign, 0.4, 1.0)
+				local stepTurn = math.clamp(ang, -maxTurn, maxTurn)
+				dirH = Pred.safeUnitXZ(Pred.rotateDirYaw(dirH, stepTurn))
+				if dirH.Magnitude < 0.5 then dirH = vDir end
+			end
+		end
+
+		local lookDist = math.max(3.8, curSpeed * dtStep * 2.4)
+		local probePos = curPos + Vector3.new(0, 0.55, 0)
+		local fwdHit = workspace:Raycast(probePos, dirH * lookDist, mParams)
+		if fwdHit then
+			local nFlat, nMag = Pred.safeUnitXZ(fwdHit.Normal)
+			local bestDir = dirH
+			local bestClear = 0
+			local targetBias = chasePosFuture and Pred.safeUnitXZ(chasePosFuture - Vector3.new(curPos.X, 0, curPos.Z)) or dirH
+
+			for _, deg in ipairs({ 32, -32, 62, -62 }) do
+				local wDir = Pred.safeUnitXZ(Pred.rotateDirYaw(dirH, math.rad(deg)))
+				local wHit = workspace:Raycast(probePos, wDir * lookDist, mParams)
+				local clearDist = wHit and (wHit.Position - probePos).Magnitude or lookDist
+				local score = clearDist + 0.8 * wDir:Dot(targetBias)
+				if score > bestClear then
+					bestClear = score
+					bestDir = wDir
+				end
+			end
+
+			if nMag > 0.05 then
+				local tangent = Pred.safeUnitXZ(dirH - nFlat * dirH:Dot(nFlat))
+				if tangent.Magnitude > 0.5 and bestClear < lookDist * 0.75 then
+					bestDir = Pred.safeUnitXZ(bestDir * 0.5 + tangent * 0.5)
+				end
+			end
+			if bestDir.Magnitude > 0.5 then
+				dirH = Pred.safeUnitXZ(dirH:Lerp(bestDir, 0.65))
+			end
+		end
+
+		local stepDisp = dirH * (curSpeed * dtStep)
+		local nextXZ = Pred.stepHorizontalWithWallSlide(curPos, stepDisp, mParams, 1)
+
+		local nextY = curPos.Y
+		if not tracker.isAirborne and not tracker.isClimbingOrSwim then
+			local stepProbe = workspace:Raycast(Vector3.new(nextXZ.X, curPos.Y + 2.8, nextXZ.Z), Vector3.new(0, -6.5, 0), mParams)
+			if stepProbe then
+				local groundY = stepProbe.Position.Y + tracker.standingOffset
+				local dy = groundY - curPos.Y
+				if dy >= -2.6 and dy <= 2.6 then
+					nextY = groundY
+				end
+			end
+		end
+		curPos = Vector3.new(nextXZ.X, nextY, nextXZ.Z)
+	end
+
+	return curPos
+end
+
+function Pred.updateAngular(pos, velXZ, shooterPos, dt)
+	local ang = tracker.angular
+	if not shooterPos then
+		ang.omega = 0
+		ang.omegaDot = 0
+		ang.vRad = 0
+		return
+	end
+
+	local radVec = Vector3.new(pos.X - shooterPos.X, 0, pos.Z - shooterPos.Z)
+	local radDir, radDist = Pred.safeUnitXZ(radVec)
+	if radDist < 1.2 then
+		ang.omega = 0
+		ang.omegaDot = 0
+		ang.vRad = 0
+		return
+	end
+
+	local tangDir = Vector3.new(-radDir.Z, 0, radDir.X)
+	local vRad = velXZ:Dot(radDir)
+	local vTang = velXZ:Dot(tangDir)
+	local newOmega = math.clamp(vTang / math.max(3.5, radDist), -4.5, 4.5)
+
+	local alpha = 1 - math.exp(-dt * 16)
+	local prevOmega = ang.omega
+	local rawDot = (newOmega - prevOmega) / math.max(dt, 1 / 120)
+	ang.omega = prevOmega + (newOmega - prevOmega) * alpha
+	ang.omegaDot = math.clamp(ang.omegaDot + (rawDot - ang.omegaDot) * (1 - math.exp(-dt * 10)), -10, 10)
+	ang.vRad = ang.vRad + (vRad - ang.vRad) * alpha
+	ang.lastShooterPos = shooterPos
+end
+
+function Pred.forecastAngularXZ(pos, t, shooterPos)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, 0, pos.Z)
+	end
+	local ang = tracker.angular
+	local sp = shooterPos or ang.lastShooterPos
+	if not sp then
+		local fb = Pred.clampVecXZ(tracker.parabolic.velXZ * t, tracker.walkCap * t)
+		return Vector3.new(pos.X + fb.X, 0, pos.Z + fb.Z)
+	end
+
+	local radVec = Vector3.new(pos.X - sp.X, 0, pos.Z - sp.Z)
+	local radDir, radDist = Pred.safeUnitXZ(radVec)
+	if radDist < 1.8 then
+		local fb = Pred.clampVecXZ(tracker.parabolic.velXZ * t, tracker.walkCap * t)
+		return Vector3.new(pos.X + fb.X, 0, pos.Z + fb.Z)
+	end
+
+	local dTheta = math.clamp(ang.omega * t + 0.15 * ang.omegaDot * t * t, -1.15, 1.15)
+	local closingScale = (ang.vRad < 0 and radDist < 20) and 0.85 or 1.0
+	local predDist = math.max(1.2, radDist + ang.vRad * t * closingScale)
+	local rotDir = Pred.rotateDirYaw(radDir, dTheta)
+
+	local candXZ = Vector3.new(sp.X + rotDir.X * predDist, 0, sp.Z + rotDir.Z * predDist)
+	local disp = Pred.clampVecXZ(Vector3.new(candXZ.X - pos.X, 0, candXZ.Z - pos.Z), tracker.walkCap * t)
+	return Vector3.new(pos.X + disp.X, 0, pos.Z + disp.Z)
+end
+
+function Pred.updateCorner(velXZ, dt)
+	local cState = tracker.corner
+	local dir, spd = Pred.safeUnitXZ(velXZ)
+	cState.speed = spd
+
+	if spd < 1.2 or dir.Magnitude < 0.5 then
+		cState.yawRate = cState.yawRate * math.exp(-dt * 16)
+		return
+	end
+
+	if cState.lastDirXZ.Magnitude > 0.5 then
+		local dot = math.clamp(cState.lastDirXZ:Dot(dir), -1, 1)
+		local crossY = cState.lastDirXZ.X * dir.Z - cState.lastDirXZ.Z * dir.X
+		local dYaw = math.atan2(crossY, dot)
+		local instRate = math.clamp(dYaw / math.max(dt, 1 / 120), -6.5, 6.5)
+		local alpha = 1 - math.exp(-dt * 14)
+		cState.yawRate = cState.yawRate + (instRate - cState.yawRate) * alpha
+	end
+	cState.lastDirXZ = dir
+end
+
+function Pred.forecastCornerPath(pos, t, mParams, subSteps)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, pos.Y, pos.Z)
+	end
+	local cState = tracker.corner
+	local velXZ = tracker.parabolic.velXZ
+	if velXZ.Magnitude < 0.5 then
+		velXZ = tracker.kalman.velXZ
+	end
+	local dirH, speedH = Pred.safeUnitXZ(velXZ)
+	if speedH < 0.8 then
+		return Vector3.new(pos.X, pos.Y, pos.Z)
+	end
+
+	local steps = subSteps or 3
+	local dtStep = t / steps
+	local curPos = Vector3.new(pos.X, pos.Y, pos.Z)
+	local curSpeed = math.min(speedH, tracker.walkCap)
+	local yawRate = cState.yawRate
+
+	for stepIdx = 1, steps do
+		local decay = math.exp(-2.8 * ((stepIdx - 0.5) * dtStep))
+		local turnAng = math.clamp(yawRate * dtStep * decay, -0.40, 0.40)
+		if math.abs(turnAng) > 1e-3 then
+			dirH = Pred.safeUnitXZ(Pred.rotateDirYaw(dirH, turnAng))
+		end
+
+		local lookDist = math.max(3.2, curSpeed * dtStep * 2.2)
+		local probeOrigin = curPos + Vector3.new(0, 0.5, 0)
+		local fwdHit = workspace:Raycast(probeOrigin, dirH * lookDist, mParams)
+		if fwdHit then
+			local bestDir = dirH
+			local bestClear = 0
+			for _, deg in ipairs({ 42, -42, 72, -72 }) do
+				local wDir = Pred.safeUnitXZ(Pred.rotateDirYaw(dirH, math.rad(deg)))
+				local wHit = workspace:Raycast(probeOrigin, wDir * lookDist, mParams)
+				local clearDist = wHit and (wHit.Position - probeOrigin).Magnitude or lookDist
+				if clearDist > bestClear then
+					bestClear = clearDist
+					bestDir = wDir
+				end
+			end
+			if bestDir.Magnitude > 0.5 then
+				dirH = Pred.safeUnitXZ(dirH:Lerp(bestDir, 0.72))
+			end
+		end
+
+		local nextXZ = Pred.stepHorizontalWithWallSlide(curPos, dirH * (curSpeed * dtStep), mParams, 1)
+		local nextY = curPos.Y
+		if not tracker.isAirborne and not tracker.isClimbingOrSwim then
+			local stepProbe = workspace:Raycast(Vector3.new(nextXZ.X, curPos.Y + 2.6, nextXZ.Z), Vector3.new(0, -6.0, 0), mParams)
+			if stepProbe then
+				local gY = stepProbe.Position.Y + tracker.standingOffset
+				if math.abs(gY - curPos.Y) <= 2.6 then
+					nextY = gY
+				end
+			end
+		end
+		curPos = Vector3.new(nextXZ.X, nextY, nextXZ.Z)
+	end
+
+	return curPos
+end
+
+function Pred.updateAdaptive()
+	local aState = tracker.adaptive
+	local cap = tracker.walkCap
+	local ring = tracker.strafe.ring
+	local n = #ring
+	if n < 3 then
+		aState.velXZ = tracker.parabolic.velXZ
+		aState.accXZ = Vector3.zero
+		aState.reversalDamp = 1.0
+		return
+	end
+
+	local latestT = ring[n].t
+	local sumW, sumVx, sumVz = 0, 0, 0
+	local recentVx, recentVz, recentW = 0, 0, 0
+	local olderVx, olderVz, olderW = 0, 0, 0
+
+	for i = 2, n do
+		local dtSeg = ring[i].t - ring[i - 1].t
+		if dtSeg >= 0.008 and (latestT - ring[i].t) <= 0.24 then
+			local age = latestT - ring[i].t
+			local w = math.exp(-age / 0.09)
+			local vx = (ring[i].pos.X - ring[i - 1].pos.X) / dtSeg
+			local vz = (ring[i].pos.Z - ring[i - 1].pos.Z) / dtSeg
+			local vClamped = Pred.clampVecXZ(Vector3.new(vx, 0, vz), cap)
+
+			sumW = sumW + w
+			sumVx = sumVx + vClamped.X * w
+			sumVz = sumVz + vClamped.Z * w
+
+			if age <= 0.075 then
+				recentW = recentW + w
+				recentVx = recentVx + vClamped.X * w
+				recentVz = recentVz + vClamped.Z * w
+			else
+				olderW = olderW + w
+				olderVx = olderVx + vClamped.X * w
+				olderVz = olderVz + vClamped.Z * w
+			end
+		end
+	end
+
+	if sumW > 1e-4 then
+		local avgV = Pred.clampVecXZ(Vector3.new(sumVx / sumW, 0, sumVz / sumW), cap)
+		aState.velXZ = Pred.clampVecXZ(avgV * 0.50 + tracker.parabolic.velXZ * 0.50, cap)
+	else
+		aState.velXZ = tracker.parabolic.velXZ
+	end
+
+	if recentW > 1e-4 and olderW > 1e-4 then
+		local vRec = Vector3.new(recentVx / recentW, 0, recentVz / recentW)
+		local vOld = Vector3.new(olderVx / olderW, 0, olderVz / olderW)
+		local recDir, recSpd = Pred.safeUnitXZ(vRec)
+		local oldDir, oldSpd = Pred.safeUnitXZ(vOld)
+
+		if recSpd > 1.5 and oldSpd > 1.5 and recDir:Dot(oldDir) < 0.30 then
+			aState.velXZ = Pred.clampVecXZ(vRec * 0.45 + tracker.parabolic.velXZ * 0.55, cap)
+			aState.accXZ = Vector3.zero
+			aState.reversalDamp = 0.82
+		else
+			aState.accXZ = Pred.clampVecXZ((vRec - vOld) / 0.11, 20)
+			aState.reversalDamp = 1.0
+		end
+	else
+		aState.accXZ = Vector3.zero
+		aState.reversalDamp = 1.0
+	end
+end
+
+function Pred.forecastAdaptiveXZ(pos, t)
+	if tracker.isStopped then
+		return Vector3.new(pos.X, 0, pos.Z)
+	end
+	local aState = tracker.adaptive
+	local tEff = t * aState.reversalDamp
+	local disp = aState.velXZ * tEff + aState.accXZ * (0.20 * tEff * tEff)
+	local clamped = Pred.clampVecXZ(disp, tracker.walkCap * t)
+	return Vector3.new(pos.X + clamped.X, 0, pos.Z + clamped.Z)
+end
+
+function Pred.getAnglePriorWeights()
+	local prof = tracker.angle
+	local w = tracker.imm.priorW
+	w[1], w[2], w[3], w[4], w[5], w[6], w[7] = 0.20, 0.18, 0.14, 0.12, 0.14, 0.08, 0.14
+	if not CONFIG.PredAngleSmart then
+		return w
+	end
+
+	if tracker.strafe.oscScore > 0.42 then
+		w[3] = w[3] + 0.18
+		w[7] = w[7] + 0.10
+	end
+	if math.abs(prof.angularRate) > 0.35 or (prof.crossing > 0.72 and prof.distXZ < 36) then
+		w[5] = w[5] + 0.16
+		w[3] = w[3] + 0.06
+	end
+	if prof.closing > 0.65 and prof.facingMe > 0.55 then
+		w[4] = w[4] + 0.14
+		w[1] = w[1] + 0.08
+	end
+	if math.abs(tracker.corner.yawRate) > 1.3 then
+		w[6] = w[6] + 0.14
+		w[7] = w[7] + 0.06
+	end
+	if tracker.isAirborne then
+		w[1] = w[1] + 0.14
+		w[2] = w[2] + 0.08
+	end
+
+	local sum = 0
+	for i = 1, 7 do sum = sum + w[i] end
+	for i = 1, 7 do w[i] = w[i] / sum end
+	return w
+end
+
+function Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
+	if Pred.getActiveMode() ~= "IMM" then
+		return
+	end
+
+	local imm = tracker.imm
+	local forecasts = imm.forecasts
+
+	local evalEntry = nil
+	while #forecasts > 0 and forecasts[1].evalAt <= now do
+		evalEntry = table.remove(forecasts, 1)
+	end
+
+	if evalEntry and not isPacketStall and (now - evalEntry.evalAt) <= 0.18 then
+		local speedH = tracker.parabolic.velXZ.Magnitude
+		local sigma = math.max(0.32, 0.24 + speedH * 0.024 + tracker.pingJitter * 1.4)
+		local inv2Var = 0.5 / (sigma * sigma)
+		local stay = 0.78
+		local switchBudget = 1 - stay
+		local priorW = Pred.getAnglePriorWeights()
+		local mu = imm.mu
+		local timeRatio = math.clamp((now - evalEntry.t0) / evalEntry.h, 0.75, 1.65)
+		local pos0 = evalEntry.pos0
+
+		local sum = 0
+		local bestIdx, bestVal = 1, -1
+		local nextMu = imm.sharp
+		for i = 1, 7 do
+			local p = evalEntry.preds[i]
+			local px = pos0.X + (p.X - pos0.X) * timeRatio
+			local pz = pos0.Z + (p.Z - pos0.Z) * timeRatio
+			local ex = pos.X - px
+			local ez = pos.Z - pz
+			local err2 = ex * ex + ez * ez
+			local like = math.exp(-math.min(18, err2 * inv2Var)) + 0.004
+			local mixed = stay * mu[i] + switchBudget * priorW[i]
+			local u = like * mixed
+			nextMu[i] = u
+			sum = sum + u
+		end
+
+		if sum > 1e-8 then
+			for i = 1, 7 do
+				mu[i] = nextMu[i] / sum
+				if mu[i] > bestVal then
+					bestVal = mu[i]
+					bestIdx = i
+				end
+			end
+			imm.dominant = Pred.IMM_NAMES[bestIdx]
+		end
+	end
+
+	if not isPacketStall then
+		local h = CONFIG.PredImmEvalHorizon
+		local p1 = Pred.forecastParabolicXZ(pos, h)
+		local p2 = Pred.forecastKalmanXZ(pos, h)
+		local p3 = Pred.forecastStrafeXZ(pos, h, shooterPos)
+		local p4Full = Pred.forecastPursuitPath(pos, h, mParams, 2)
+		local p4 = Vector3.new(p4Full.X, 0, p4Full.Z)
+		local p5 = Pred.forecastAngularXZ(pos, h, shooterPos)
+		local p6Full = Pred.forecastCornerPath(pos, h, mParams, 2)
+		local p6 = Vector3.new(p6Full.X, 0, p6Full.Z)
+		local p7 = Pred.forecastAdaptiveXZ(pos, h)
+
+		table.insert(forecasts, {
+			t0 = now,
+			h = h,
+			pos0 = pos,
+			evalAt = now + h,
+			preds = { p1, p2, p3, p4, p5, p6, p7 },
+		})
+		while #forecasts > 32 do
+			table.remove(forecasts, 1)
+		end
+	end
+end
+
+function Pred.forecastByActiveMode(mode, pos, t, mParams, shooterPos, fullScan)
+	if tracker.isStopped and not tracker.isAirborne and not tracker.isClimbingOrSwim then
+		return Vector3.new(pos.X, pos.Y, pos.Z)
+	end
+
+	local subSteps = fullScan and 5 or 3
+	if mode == "Kalman" then
+		local targetXZ = Pred.forecastKalmanXZ(pos, t)
+		local clampedXZ = Pred.stepHorizontalWithWallSlide(pos, Vector3.new(targetXZ.X - pos.X, 0, targetXZ.Z - pos.Z), mParams, 2)
+		return Pred.solveVertical(pos, clampedXZ, tracker.kalman.velY, t, mParams)
+	elseif mode == "Parabolic" then
+		local targetXZ = Pred.forecastParabolicXZ(pos, t)
+		local clampedXZ = Pred.stepHorizontalWithWallSlide(pos, Vector3.new(targetXZ.X - pos.X, 0, targetXZ.Z - pos.Z), mParams, 2)
+		return Pred.solveVertical(pos, clampedXZ, tracker.parabolic.velY, t, mParams)
+	elseif mode == "Strafe" then
+		local targetXZ = Pred.forecastStrafeXZ(pos, t, shooterPos)
+		local clampedXZ = Pred.stepHorizontalWithWallSlide(pos, Vector3.new(targetXZ.X - pos.X, 0, targetXZ.Z - pos.Z), mParams, 2)
+		return Pred.solveVertical(pos, clampedXZ, tracker.kalman.velY, t, mParams)
+	elseif mode == "Pursuit" then
+		local pathPos = Pred.forecastPursuitPath(pos, t, mParams, subSteps)
+		if tracker.isAirborne or tracker.isClimbingOrSwim then
+			return Pred.solveVertical(pos, Vector3.new(pathPos.X, 0, pathPos.Z), tracker.kalman.velY, t, mParams)
+		end
+		return pathPos
+	elseif mode == "Angular" then
+		local targetXZ = Pred.forecastAngularXZ(pos, t, shooterPos)
+		local clampedXZ = Pred.stepHorizontalWithWallSlide(pos, Vector3.new(targetXZ.X - pos.X, 0, targetXZ.Z - pos.Z), mParams, 2)
+		return Pred.solveVertical(pos, clampedXZ, tracker.kalman.velY, t, mParams)
+	elseif mode == "Corner" then
+		local pathPos = Pred.forecastCornerPath(pos, t, mParams, subSteps)
+		if tracker.isAirborne or tracker.isClimbingOrSwim then
+			return Pred.solveVertical(pos, Vector3.new(pathPos.X, 0, pathPos.Z), tracker.kalman.velY, t, mParams)
+		end
+		return pathPos
+	elseif mode == "Adaptive" then
+		local targetXZ = Pred.forecastAdaptiveXZ(pos, t)
+		local clampedXZ = Pred.stepHorizontalWithWallSlide(pos, Vector3.new(targetXZ.X - pos.X, 0, targetXZ.Z - pos.Z), mParams, 2)
+		return Pred.solveVertical(pos, clampedXZ, tracker.kalman.velY, t, mParams)
+	end
+
+	local mu = tracker.imm.mu
+	local sharp = tracker.imm.sharp
+	local sSum = 0
+	for i = 1, 7 do
+		local w = mu[i] ^ 1.65
+		sharp[i] = w
+		sSum = sSum + w
+	end
+	for i = 1, 7 do
+		sharp[i] = (sSum > 1e-6) and (sharp[i] / sSum) or mu[i]
+	end
+
+	local p1 = Pred.forecastParabolicXZ(pos, t)
+	local p2 = Pred.forecastKalmanXZ(pos, t)
+	local p3 = Pred.forecastStrafeXZ(pos, t, shooterPos)
+	local p4Full = Pred.forecastPursuitPath(pos, t, mParams, fullScan and 4 or 2)
+	local p5 = Pred.forecastAngularXZ(pos, t, shooterPos)
+	local p6Full = Pred.forecastCornerPath(pos, t, mParams, fullScan and 4 or 2)
+	local p7 = Pred.forecastAdaptiveXZ(pos, t)
+
+	local blendX = sharp[1] * p1.X + sharp[2] * p2.X + sharp[3] * p3.X + sharp[4] * p4Full.X + sharp[5] * p5.X + sharp[6] * p6Full.X + sharp[7] * p7.X
+	local blendZ = sharp[1] * p1.Z + sharp[2] * p2.Z + sharp[3] * p3.Z + sharp[4] * p4Full.Z + sharp[5] * p5.Z + sharp[6] * p6Full.Z + sharp[7] * p7.Z
+	local dispXZ = Pred.clampVecXZ(Vector3.new(blendX - pos.X, 0, blendZ - pos.Z), tracker.walkCap * t)
+	local clampedXZ = Pred.stepHorizontalWithWallSlide(pos, dispXZ, mParams, 2)
+
+	return Pred.solveVertical(pos, clampedXZ, tracker.kalman.velY, t, mParams)
+end
+
+function Pred.solveFinalAim(extraLead, fullScan, allowCornerSweep, overrideOrigins)
 	local murdChar = tracker.char
 	local murdHRP = tracker.hrp
-	local murdHum = tracker.hum
 	if not murdChar or not murdHRP or not murdHRP.Parent then return end
 
 	local mParams = getMapParams()
 	local lParams = getLosParams()
-	updatePredictionState(murdHRP, murdHum, mParams)
-	local leadOffset = computeTargetLead(murdHRP, murdHum, mParams)
+	local pos = murdHRP.Position
+	local origins = overrideOrigins or getShooterOriginsFast(true)
+	local shooterPos = origins[1] or (ensureLocalState().hrp and ensureLocalState().hrp.Position)
 
-	local origins = overrideOrigins or getShooterOriginsFast()
-	local chosenPos, chosenPart, foundLOS, sawInnocent = resolveTargetWithLOS(murdChar, origins, lParams, mParams, leadOffset, allowCornerSweep)
+	Pred.computeAngleProfile(shooterPos, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
+	local t = math.clamp(tracker.leadTime * tracker.angle.leadScale + (extraLead or 0), CONFIG.PredMinLead, CONFIG.PredMaxLead)
+	tracker.effectiveLead = t
+
+	local mode = Pred.getActiveMode()
+	tracker.activeMode = mode
+
+	local rawPredPos = Pred.forecastByActiveMode(mode, pos, t, mParams, shooterPos, fullScan)
+	tracker.predPos = rawPredPos
+
+	local delta = rawPredPos - pos
+	local chosenPos, chosenPart, chosenSource, foundLOS, sawInnocent = Pred.resolveTargetWithLOS(murdChar, delta, origins, lParams, allowCornerSweep)
 	if not chosenPos then
-		local fallbackPart = murdChar:FindFirstChild("UpperTorso")
-			or murdChar:FindFirstChild("HumanoidRootPart")
-			or murdChar:FindFirstChild("Torso")
-			or murdHRP
-		chosenPos = fallbackPart.Position + leadOffset
+		local fallbackPart = (tracker.isAirborne and murdHRP) or murdChar:FindFirstChild("UpperTorso") or murdHRP
+		chosenPos = fallbackPart.Position + delta
 		chosenPart = fallbackPart.Name
+		chosenSource = fallbackPart
 		foundLOS = false
 		if #origins > 0 and isLineBlockedByInnocent(origins[1], chosenPos) then
 			sawInnocent = true
 		end
 	end
 
+	local jAdj = tracker.angle.jumpAdjustY
+	if jAdj and jAdj > 0.01 then
+		local yOff = (chosenPart == "Head") and math.min(0.24, jAdj * 0.35) or jAdj
+		local headPart = murdChar:FindFirstChild("Head")
+		if headPart and headPart:IsA("BasePart") then
+			local maxAimY = headPart.Position.Y + delta.Y + (headPart.Size.Y * 0.30)
+			yOff = math.max(0, math.min(yOff, maxAimY - chosenPos.Y))
+		end
+		if yOff > 0.01 then
+			local adjPos = chosenPos + Vector3.new(0, yOff, 0)
+			local origClear = #origins > 0 and isClearFromOrigin(origins[1], adjPos, lParams) and not isLineBlockedByInnocent(origins[1], adjPos)
+			if (foundLOS and origClear) or ((not foundLOS) and not (#origins > 0 and isLineBlockedByInnocent(origins[1], adjPos))) then
+				chosenPos = adjPos
+			end
+		end
+	end
+
 	tracker.aimPos = chosenPos
 	tracker.aimPart = chosenPart
+	tracker.sourcePart = chosenSource
 	tracker.hasLOS = foundLOS
 	tracker.innocentBlocked = sawInnocent
 	tracker.wallbangReady = (not foundLOS) and CONFIG.Wallbang and (not sawInnocent)
 end
 
-local function clearTarget()
+function Pred.clearTarget()
 	if tracker.char then
 		tracker.player = nil
 		tracker.char = nil
 		tracker.hrp = nil
 		tracker.hum = nil
+		tracker.predPos = nil
 		tracker.aimPos = nil
+		tracker.sourcePart = nil
 		tracker.hasLOS = false
 		tracker.innocentBlocked = false
 		tracker.wallbangReady = false
-		tracker.velSampleAt = 0
-		tracker.lastHorizDir = Vector3.zero
-		tracker.lastHorizSpeed = 0
-		tracker.flipDamp = 1
-		tracker.flipUntil = 0
-		tracker.lastGroundedRootY = nil
-		tracker.rootHeightAboveFloor = nil
 		filterDirty = true
 	end
+	Pred.hideVisuals()
 end
 
-local function updateTarget()
+function Pred.update(dt)
 	local murd = findMurderer()
 	if not murd or not murd.Character or murd == localPlayer then
-		clearTarget()
+		Pred.clearTarget()
 		return
 	end
 
@@ -764,29 +2335,202 @@ local function updateTarget()
 		tracker.hasLOS = false
 		tracker.wallbangReady = false
 		tracker.aimPos = nil
+		tracker.predPos = nil
+		Pred.hideVisuals()
 		return
 	end
 
-	if tracker.char ~= murdChar then
-		tracker.player = murd
-		tracker.char = murdChar
-		tracker.hrp = murdHRP
-		tracker.hum = murdHum
-		tracker.velSampleAt = 0
-		tracker.lastHorizDir = Vector3.zero
-		tracker.lastHorizSpeed = 0
-		tracker.flipDamp = 1
-		tracker.flipUntil = 0
-		tracker.lastGroundedRootY = nil
-		tracker.rootHeightAboveFloor = nil
-		filterDirty = true
-	else
-		tracker.player = murd
-		tracker.hrp = murdHRP
-		tracker.hum = murdHum
+	local now = os.clock()
+	local pos = murdHRP.Position
+	if tracker.char ~= murdChar or not tracker.lastPos or (pos - tracker.lastPos).Magnitude > 25 then
+		Pred.resetTracker(murd, murdChar, murdHRP, murdHum, pos)
 	end
 
-	solveDirectAim(false)
+	local safeDt = math.clamp((dt and dt > 0) and dt or (1 / 60), 1 / 240, 0.12)
+	tracker.frameCount = tracker.frameCount + 1
+	tracker.settledFrames = tracker.settledFrames + 1
+
+	local rawVel = murdHRP.AssemblyLinearVelocity
+	local rawVelXZ = Vector3.new(rawVel.X, 0, rawVel.Z)
+	local snapMoved = false
+	local snapDt = 0
+	local prevSnapY = tracker.prevSnapPosY
+	if not tracker.lastSnapshotPos or (pos - tracker.lastSnapshotPos).Magnitude > 1e-4 then
+		if tracker.prevSnapTime and tracker.prevSnapTime > 0 then
+			snapMoved = true
+			snapDt = now - tracker.prevSnapTime
+		end
+		tracker.prevSnapPosY = pos.Y
+		tracker.prevSnapTime = now
+		tracker.lastSnapshotPos = pos
+		tracker.lastSnapshotTime = now
+	end
+	local stallAge = now - tracker.lastSnapshotTime
+	local isPacketStall = (stallAge > 0.022 and stallAge < 0.12 and (rawVelXZ.Magnitude > 2.5 or math.abs(rawVel.Y) > 5.0))
+
+	local measuredSpd = rawVelXZ.Magnitude
+	local humWalk = math.clamp(murdHum.WalkSpeed + 1.5, 16, CONFIG.PredMaxSpeed)
+	tracker.walkCap = math.max(humWalk, math.min(measuredSpd + 1.0, CONFIG.PredMaxSpeed))
+
+	local mParams = getMapParams()
+	local floorProbe = workspace:Raycast(pos, VEC_DOWN_14, mParams)
+	local humState = murdHum:GetState()
+	local isSeated = (humState == Enum.HumanoidStateType.Seated) or murdHum.Sit
+	local isClimbingOrSwim = humState == Enum.HumanoidStateType.Climbing or humState == Enum.HumanoidStateType.Swimming
+	local exactStand = Pred.getExactStandingOffset(murdHRP, murdHum)
+	local distAboveFloor = floorProbe and (pos.Y - floorProbe.Position.Y) or math.huge
+
+	local isAirborne = false
+	if not isClimbingOrSwim and not isSeated then
+		if humState == Enum.HumanoidStateType.Freefall
+			or humState == Enum.HumanoidStateType.Jumping
+			or (murdHum.Jump and rawVel.Y > 1.0)
+			or rawVel.Y > 12.0
+			or not floorProbe
+			or distAboveFloor > (tracker.standingOffset + 0.55)
+		then
+			isAirborne = true
+		elseif murdHum.FloorMaterial == Enum.Material.Air
+			and (rawVel.Y < -2.2 or rawVel.Y > 4.0 or distAboveFloor > (tracker.standingOffset + 0.30))
+		then
+			isAirborne = true
+		end
+	end
+
+	local justLaunchedJump = (not tracker.wasAirborne) and isAirborne and (humState == Enum.HumanoidStateType.Jumping or (murdHum.Jump and rawVel.Y > 1.0) or rawVel.Y > 10.0)
+	if isAirborne ~= tracker.wasAirborne then
+		tracker.wasAirborne = isAirborne
+		tracker.lastAirTransition = now
+	end
+
+	local hasNewVelSample = snapMoved or (math.abs(rawVel.Y - tracker.lastRawVelY) > 0.75)
+	tracker.lastRawVelY = rawVel.Y
+
+	local hasFreshMeasVy = false
+	if snapMoved and snapDt >= 0.008 and snapDt <= 0.18 and prevSnapY ~= nil then
+		local rawDispVy = (pos.Y - prevSnapY) / snapDt
+		-- Average velocity over [t_prev, t_now] equals vy(now) + 0.5*g*dt, so subtract 0.5*g*dt to recover vy(now)
+		local corrVy = isAirborne and (rawDispVy - 0.5 * workspace.Gravity * snapDt) or rawDispVy
+		tracker.measVelY = math.clamp(corrVy, -260, 120)
+		if not justLaunchedJump and (now - tracker.lastAirTransition) > math.max(snapDt, 0.035) then
+			hasFreshMeasVy = true
+		end
+	end
+
+	tracker.isAirborne = isAirborne
+	tracker.isClimbingOrSwim = isClimbingOrSwim
+	tracker.isStopped = isSeated or (
+		(not isAirborne) and (not isClimbingOrSwim)
+		and rawVelXZ.Magnitude < 1.15
+		and murdHum.MoveDirection.Magnitude < 0.08
+		and (pos - tracker.lastPos).Magnitude < 0.08
+	)
+
+	if not isAirborne and floorProbe and math.abs(rawVel.Y) < 2.0 then
+		local measuredOffset = pos.Y - floorProbe.Position.Y
+		if measuredOffset > 1.5 and measuredOffset < 5.5 then
+			tracker.standingOffset = tracker.standingOffset * 0.75 + measuredOffset * 0.25
+		else
+			tracker.standingOffset = tracker.standingOffset * 0.8 + exactStand * 0.2
+		end
+	elseif isAirborne then
+		tracker.standingOffset = tracker.standingOffset * 0.9 + exactStand * 0.1
+	end
+
+	if (tracker.frameCount % 4) == 1 then
+		local rawPing = Pred.samplePing()
+		local pingAlpha = 1 - math.exp(-safeDt * 4 * 5.5)
+		tracker.pingJitter = tracker.pingJitter + (math.abs(rawPing - tracker.smoothPing) - tracker.pingJitter) * pingAlpha
+		tracker.smoothPing = tracker.smoothPing + (rawPing - tracker.smoothPing) * pingAlpha
+
+		local adaptiveInterp = CONFIG.PredInterpDelay + math.clamp(
+			tracker.pingJitter * CONFIG.PredJitterScale + math.max(0, tracker.smoothPing - 0.14) * 0.12,
+			0,
+			0.075
+		)
+		tracker.leadTime = math.clamp(
+			tracker.smoothPing * CONFIG.PredPingScale + adaptiveInterp,
+			CONFIG.PredMinLead,
+			CONFIG.PredMaxLead
+		)
+	end
+
+	local myHRP = ensureLocalState().hrp
+	local shooterPos = peekShooterPosOverride or (myHRP and myHRP.Position or nil)
+
+	Pred.updateKalman(pos, rawVelXZ, rawVel.Y, safeDt, isPacketStall, murdHum, tracker.measVelY, hasFreshMeasVy, hasNewVelSample, justLaunchedJump)
+	Pred.updateParabolic(murdHum, rawVel, safeDt, isPacketStall, tracker.measVelY, hasFreshMeasVy, hasNewVelSample, justLaunchedJump)
+	Pred.updateStrafe(now, pos)
+	Pred.updatePursuit(murd, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
+	Pred.updateAngular(pos, tracker.parabolic.velXZ, shooterPos, safeDt)
+	Pred.updateCorner(tracker.parabolic.velXZ, safeDt)
+	Pred.updateAdaptive()
+
+	Pred.computeAngleProfile(shooterPos, pos, tracker.parabolic.velXZ, murdHRP.CFrame.LookVector)
+	Pred.updateIMM(now, pos, shooterPos, mParams, isPacketStall)
+
+	local settleConf = math.clamp(tracker.settledFrames / 4, 0, 1)
+	local innovConf = math.clamp(1 - math.max(0, tracker.kalman.innovNorm - 2.2) * 0.20, 0.25, 1.0)
+	local strafePenalty = (tracker.strafe.oscScore > 0.65 and tracker.angle.distXZ > 28) and 0.85 or 1.0
+	tracker.predConfidence = settleConf * innovConf * strafePenalty
+	tracker.lastPos = pos
+
+	local hasGunNow = localHasGun()
+	if not peekShooterPosOverride then
+		local doFullSweep = hasGunNow and CONFIG.AutoShoot and ((tracker.frameCount % 4) == 0)
+		Pred.solveFinalAim(0, doFullSweep, false)
+	end
+
+	local shouldShow = CONFIG.ShowPredictionDot and (not CONFIG.ShowPredOnlyWithGun or hasGunNow)
+	if shouldShow then
+		Pred.ensureVisuals()
+		if predVisuals.dot and predVisuals.origin and tracker.aimPos and tracker.sourcePart and tracker.sourcePart.Parent then
+			local col = tracker.hasLOS and CONFIG.PredReadyColor
+				or (tracker.wallbangReady and CONFIG.PredWallbangColor or CONFIG.PredBlockedColor)
+			predVisuals.origin.CFrame = CFrame.new(tracker.sourcePart.Position)
+			predVisuals.dot.CFrame = CFrame.new(tracker.aimPos)
+			if predVisuals.dot.Transparency ~= 0.15 then
+				predVisuals.dot.Transparency = 0.15
+				predVisuals.hl.Enabled = true
+				predVisuals.bbg.Enabled = true
+				predVisuals.beam.Enabled = true
+			end
+
+			if predVisuals.lastColor ~= col then
+				predVisuals.lastColor = col
+				predVisuals.dot.Color = col
+				predVisuals.hl.FillColor = col
+				predVisuals.label.TextColor3 = col
+				predVisuals.beam.Color = ColorSequence.new(col)
+			end
+
+			local modeTag = (tracker.activeMode == "IMM") and ("IMM:" .. tracker.imm.dominant) or tracker.activeMode
+			local angleTag = CONFIG.PredAngleSmart and (" [" .. tracker.angle.tag .. "]") or ""
+			local stateTag = tracker.hasLOS and "" or (tracker.wallbangReady and " [WB]" or " [COV]")
+			local nextText = string.format("◎ [%s]%s %s · %dms%s", modeTag, angleTag, tracker.aimPart, math.round(tracker.effectiveLead * 1000), stateTag)
+			if predVisuals.lastText ~= nextText then
+				predVisuals.lastText = nextText
+				predVisuals.label.Text = nextText
+			end
+		end
+	else
+		Pred.hideVisuals()
+	end
+end
+
+function Pred.cycleMode()
+	local cur = Pred.getActiveMode()
+	local idx = 1
+	for i, name in ipairs(Pred.MODES) do
+		if name == cur then
+			idx = i
+			break
+		end
+	end
+	local nextMode = Pred.MODES[(idx % #Pred.MODES) + 1]
+	CONFIG.PredictionMode = nextMode
+	tracker.activeMode = nextMode
+	notify("Prediction", "Method: " .. nextMode)
 end
 
 -- ============================================================================
@@ -1441,213 +3185,10 @@ local function toggleGunGrabLoop()
 	end
 end
 
--- ============================================================================
--- 6B. OPTIMIZED 7-STUD COIN AURA (ZERO-LAG O(1) SWAP-REMOVE CACHE)
--- ============================================================================
-local coinList = {}
-local coinHomeCF = {}
-local coinTouchCache = {}
-local coinIndex = {}
-local coinContainerConns = {}
-local lastCoinTick = 0
-local coinAuraRadSq = CONFIG.CoinAuraRadius * CONFIG.CoinAuraRadius
-
-local function resolveCoinPart(inst)
-	if inst:IsA("BasePart") then
-		return inst
-	end
-	if inst:IsA("Model") then
-		return inst:FindFirstChild("MainCoin")
-			or inst.PrimaryPart
-			or inst:FindFirstChildWhichIsA("BasePart", true)
-	end
-	return nil
-end
-
-local function untrackCoin(inst)
-	local part = (inst and coinIndex[inst]) and inst or (inst and resolveCoinPart(inst) or nil)
-	if not part then return end
-	local idx = coinIndex[part]
-	if idx then
-		local last = coinList[#coinList]
-		coinList[idx] = last
-		if last and last ~= part then
-			coinIndex[last] = idx
-		end
-		coinList[#coinList] = nil
-		coinIndex[part] = nil
-	end
-	coinHomeCF[part] = nil
-	coinTouchCache[part] = nil
-end
-
-local function trackCoin(inst)
-	if not inst or not inst.Parent then return end
-	local part = resolveCoinPart(inst)
-	if not part or not part.Parent then return end
-	if coinIndex[part] then return end
-
-	local idx = #coinList + 1
-	coinList[idx] = part
-	coinIndex[part] = idx
-	coinHomeCF[part] = part.CFrame
-	coinTouchCache[part] = part:FindFirstChildWhichIsA("TouchTransmitter") or part:FindFirstChildWhichIsA("TouchTransmitter", true)
-end
-
-local function hookCoinContainer(container)
-	if not container or coinContainerConns[container] then return end
-	local cList = {}
-	coinContainerConns[container] = cList
-
-	for _, child in ipairs(container:GetChildren()) do
-		trackCoin(child)
-	end
-
-	table.insert(cList, container.ChildAdded:Connect(function(child)
-		if not scriptActive then return end
-		trackCoin(child)
-		if child:IsA("Model") and not resolveCoinPart(child) then
-			task.defer(function()
-				if scriptActive and child.Parent then
-					trackCoin(child)
-				end
-			end)
-		end
-	end))
-
-	table.insert(cList, container.ChildRemoved:Connect(function(child)
-		if child:IsA("BasePart") then
-			untrackCoin(child)
-		elseif child:IsA("Model") then
-			for _, sub in ipairs(child:GetDescendants()) do
-				if coinIndex[sub] then
-					untrackCoin(sub)
-				end
-			end
-		end
-	end))
-
-	table.insert(cList, container.AncestryChanged:Connect(function(_, newParent)
-		if not newParent then
-			clearConnList(cList)
-			coinContainerConns[container] = nil
-			for i = #coinList, 1, -1 do
-				local p = coinList[i]
-				if not p.Parent or p:IsDescendantOf(container) then
-					untrackCoin(p)
-				end
-			end
-		end
-	end))
-end
-
-local function restoreTrackedCoins()
-	for i = #coinList, 1, -1 do
-		local coin = coinList[i]
-		if not coin or not coin.Parent then
-			untrackCoin(coin)
-		else
-			local home = coinHomeCF[coin]
-			if home and (coin.Position - home.Position).Magnitude > 0.25 then
-				coin.CFrame = home
-			end
-		end
-	end
-end
-
-local function stepCoinAura(now, isShootingNow)
-	if not CONFIG.CoinAura then return end
-	if isShootingNow then return end
-	if (now - lastCoinTick) < CONFIG.CoinAuraInterval then return end
-	lastCoinTick = now
-
-	local n = #coinList
-	if n == 0 then return end
-
-	local ls = ensureLocalState()
-	local hrp = ls.hrp
-	local hum = ls.hum
-	if not hrp or not hum or hum.Health <= 0 then return end
-
-	local myCF = hrp.CFrame
-	local mx, my, mz = myCF.X, myCF.Y, myCF.Z
-	local maxRadSq = coinAuraRadSq
-
-	local i = 1
-	while i <= #coinList do
-		local coin = coinList[i]
-		if not coin or not coin.Parent then
-			untrackCoin(coin)
-		elseif coin.Transparency >= 0.99 then
-			i = i + 1
-		else
-			local home = coinHomeCF[coin]
-			if not home then
-				home = coin.CFrame
-				coinHomeCF[coin] = home
-			end
-
-			local hp = home.Position
-			local dx = hp.X - mx
-			local dy = hp.Y - my
-			local dz = hp.Z - mz
-			local distSq = dx * dx + dy * dy + dz * dz
-
-			if distSq <= maxRadSq then
-				coin.CFrame = myCF
-				coin.AssemblyLinearVelocity = Vector3.zero
-				coin.AssemblyAngularVelocity = Vector3.zero
-
-				if firetouchinterest then
-					local touch = coinTouchCache[coin]
-					if not touch or touch.Parent ~= coin then
-						touch = coin:FindFirstChildWhichIsA("TouchTransmitter") or coin:FindFirstChildWhichIsA("TouchTransmitter", true)
-						coinTouchCache[coin] = touch
-					end
-					if touch then
-						pcall(firetouchinterest, hrp, coin, 0)
-						pcall(firetouchinterest, hrp, coin, 1)
-					end
-				end
-			elseif (coin.Position - hp).Magnitude > 0.5 then
-				coin.CFrame = home
-			end
-			i = i + 1
-		end
-	end
-end
-
-pcall(function()
-	for _, tagged in ipairs(CollectionService:GetTagged("ServerCoinPart")) do
-		trackCoin(tagged)
-	end
-	table.insert(connections, CollectionService:GetInstanceAddedSignal("ServerCoinPart"):Connect(function(inst)
-		if not scriptActive then return end
-		trackCoin(inst)
-		if inst:IsA("Model") and not resolveCoinPart(inst) then
-			task.defer(function()
-				if scriptActive and inst.Parent then trackCoin(inst) end
-			end)
-		end
-	end))
-	table.insert(connections, CollectionService:GetInstanceRemovedSignal("ServerCoinPart"):Connect(untrackCoin))
-end)
-
 table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 	local name = desc.Name
 	if name == "GunDrop" then
 		setupGunAura(desc)
-		return
-	elseif name == "CoinContainer" then
-		hookCoinContainer(desc)
-		return
-	elseif name == "Coin_Server" then
-		trackCoin(desc)
-		if desc:IsA("Model") and not resolveCoinPart(desc) then
-			task.defer(function()
-				if scriptActive and desc.Parent then trackCoin(desc) end
-			end)
-		end
 		return
 	elseif name == "Trap" then
 		task.defer(function()
@@ -1673,10 +3214,6 @@ end))
 table.insert(connections, workspace.DescendantRemoving:Connect(function(desc)
 	if desc == activeGunDrop then
 		cleanupGunAura()
-	elseif coinIndex[desc] then
-		untrackCoin(desc)
-	elseif desc.Name == "Coin_Server" and desc:IsA("Model") then
-		untrackCoin(desc)
 	end
 end))
 
@@ -1688,10 +3225,6 @@ task.spawn(function()
 		local name = desc.Name
 		if name == "GunDrop" and not activeGunDrop then
 			setupGunAura(desc)
-		elseif name == "CoinContainer" then
-			hookCoinContainer(desc)
-		elseif name == "Coin_Server" then
-			trackCoin(desc)
 		elseif name == "Trap" then
 			applyTrapESP(desc)
 		elseif CONFIG.FPSBooster and (desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Smoke") or desc:IsA("Fire") or desc:IsA("Sparkles")) then
@@ -1706,7 +3239,7 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- 7. DETAILED SHOT TRACER, REMOTE RESOLVER & WALLBANG SHOOTER
+-- 7. DETAILED SHOT TRACER, REMOTE RESOLVER & COLLINEAR UNMISSABLE SYNC
 -- ============================================================================
 local isShooting = false
 local lastFailedAutoPeek = 0
@@ -2125,12 +3658,61 @@ local function safeLookAtFlat(cand, targetPos, fallbackCF)
 	return fallbackCF and (fallbackCF.Rotation + cand) or CFrame.new(cand)
 end
 
-local function findWallbangPeekCFrame(myHRP, murdLook, targetPos, mParams, lParams)
-	local murdLookFlat = safeUnitXZ(murdLook or Vector3.new(0, 0, -1))
+local function findCollinearPeekCFrame(myHRP, murdLook, targetPos, velXZ, mParams, lParams, allowLocalStep, allowRingPeek)
+	local myPos = myHRP.Position
+
+	local velDir, velSpd = Pred.safeUnitXZ(velXZ or Vector3.zero)
+	if velSpd > 1.2 and (allowLocalStep or allowRingPeek) then
+		local baseD = CONFIG.UnmissableSyncDist
+		for _, dist in ipairs({ baseD, baseD + 3.0, math.max(7.5, baseD - 2.0) }) do
+			for _, sign in ipairs({ -1, 1 }) do
+				for _, yOff in ipairs({ 0.2, 2.5 }) do
+					local cand = Vector3.new(
+						targetPos.X + velDir.X * (sign * dist),
+						targetPos.Y + yOff,
+						targetPos.Z + velDir.Z * (sign * dist)
+					)
+					if isValidPeekCandidate(cand, targetPos, mParams, lParams) then
+						return safeLookAtFlat(cand, targetPos, myHRP.CFrame)
+					end
+				end
+			end
+		end
+	end
+
+	if allowLocalStep then
+		local rightVec = myHRP.CFrame.RightVector
+		local lookVec = myHRP.CFrame.LookVector
+		local localOffsets = {}
+		for _, r in ipairs({4.5, 8.0}) do
+			table.insert(localOffsets, rightVec * r)
+			table.insert(localOffsets, -rightVec * r)
+			table.insert(localOffsets, Vector3.new(0, r, 0))
+			table.insert(localOffsets, lookVec * r)
+		end
+
+		for _, off in ipairs(localOffsets) do
+			local cand = myPos + off
+			if (cand - targetPos).Magnitude >= 4.5
+				and isClearFromOrigin(myPos, cand, mParams)
+				and hasOpenClearance(cand, mParams)
+				and isClearFromOrigin(cand, targetPos, lParams)
+				and not isLineBlockedByInnocent(cand, targetPos)
+			then
+				return safeLookAtFlat(cand, targetPos, myHRP.CFrame)
+			end
+		end
+	end
+
+	if not allowRingPeek then
+		return nil
+	end
+
+	local murdLookFlat = Pred.safeUnitXZ(murdLook or Vector3.new(0, 0, -1))
 	local backCand = nil
 	local fallbackCand = nil
 
-	for _, radius in ipairs({ CONFIG.WallbangStandOffMin, 15, CONFIG.WallbangStandOffMax }) do
+	for _, radius in ipairs({ CONFIG.UnmissableSyncDist, CONFIG.WallbangStandOffMin, 15, CONFIG.WallbangStandOffMax }) do
 		for _, yOff in ipairs({ 0.3, 3.2, 6.5 }) do
 			for step = 0, 11 do
 				local ang = (step / 12) * (math.pi * 2)
@@ -2199,24 +3781,33 @@ local function shootMurderer(silentNoNotify)
 		end
 
 		localState.dirty = true
-		updateTarget()
-		solveDirectAim(true)
+		Pred.solveFinalAim(0, true, true)
 
 		local murdChar = murd.Character
 		local murdHRP = murdChar and (murdChar:FindFirstChild("HumanoidRootPart") or murdChar:FindFirstChild("UpperTorso"))
 		if not murdHRP then return end
 
 		local targetPos = tracker.aimPos or murdHRP.Position
-		local origins = getShooterOriginsFast()
+		local origins = getShooterOriginsFast(true)
 		local originPos = origins[1] or myHRP.Position
 		local gunHandle = gun:FindFirstChild("Handle")
 		local muzzlePos = (gunHandle and gunHandle.Position) or myHRP.Position
-		local reloadSec = getGunReloadTime(gun)
+		local reloadSec = getGunReloadTime(gun) + ((tracker.smoothPing > 0.18) and 0.06 or 0)
 		local didWallbang = false
 
 		if remoteKind == "Shoot" then
 			local fireOrigin = originPos
-			if not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
+			local velDir, velSpd = Pred.safeUnitXZ(tracker.parabolic.velXZ)
+			if CONFIG.UnmissableSync and velSpd > 1.2 and (tracker.hasLOS or CONFIG.Wallbang) then
+				local candOrigin = targetPos - velDir * 4.5
+				if isClearFromOrigin(candOrigin, targetPos, getLosParams()) and isClearFromOrigin(targetPos, candOrigin, getMapParams()) and not isLineBlockedByInnocent(candOrigin, targetPos) then
+					fireOrigin = candOrigin
+					didWallbang = not tracker.hasLOS
+				elseif not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
+					fireOrigin = findWallExitOrigin(originPos, targetPos, getLosParams())
+					didWallbang = true
+				end
+			elseif not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
 				fireOrigin = findWallExitOrigin(originPos, targetPos, getLosParams())
 				didWallbang = true
 			end
@@ -2226,20 +3817,28 @@ local function shootMurderer(silentNoNotify)
 			spawnShotLine(muzzlePos, targetPos, didWallbang)
 			if not silentNoNotify then
 				local modeTag = didWallbang and " [WALLBANG]" or ""
-				notify("Shoot", string.format("Fired at %s (%s)%s", murd.DisplayName, tracker.aimPart, modeTag))
+				notify("Shoot", string.format("Fired at %s (%s · %dms)%s", murd.DisplayName, tracker.aimPart, math.round(tracker.effectiveLead * 1000), modeTag))
 			end
 		elseif remoteKind == "CreateBeam" then
+			local murdDist = (targetPos - originPos).Magnitude
+			local murdSpd = tracker.parabolic.velXZ.Magnitude
 			local needsWallbang = (not tracker.hasLOS) and CONFIG.Wallbang
+			local needsUnmissable = CONFIG.UnmissableSync and tracker.hasLOS and (murdDist > 11.5 or murdSpd > 4.0 or tracker.isAirborne or tracker.angle.shooterAirborne)
+
 			local peekCF = nil
-			if needsWallbang and CONFIG.WallbangBlinkPeek then
-				peekCF = findWallbangPeekCFrame(
+			if (needsWallbang and CONFIG.WallbangBlinkPeek) or needsUnmissable then
+				local allowRing = (needsWallbang and CONFIG.WallbangBlinkPeek) or ((not needsWallbang) and needsUnmissable)
+				peekCF = findCollinearPeekCFrame(
 					myHRP,
 					murdHRP.CFrame.LookVector,
 					targetPos,
+					tracker.parabolic.velXZ,
 					getMapParams(),
-					getLosParams()
+					getLosParams(),
+					not needsWallbang,
+					allowRing
 				)
-				if not peekCF then
+				if not peekCF and needsWallbang then
 					lastFailedAutoPeek = os.clock()
 					if not silentNoNotify then
 						notify("Shoot", "No clear wallbang peek angle!")
@@ -2257,7 +3856,7 @@ local function shootMurderer(silentNoNotify)
 			local didFire = false
 
 			if peekCF then
-				didWallbang = true
+				didWallbang = needsWallbang
 				local savedCF = myHRP.CFrame
 				local savedVel = myHRP.AssemblyLinearVelocity
 				local savedAutoRotate = myHum.AutoRotate
@@ -2278,7 +3877,9 @@ local function shootMurderer(silentNoNotify)
 					holding = false
 				end)
 
-				local peekSync = math.clamp(CONFIG.WallbangPeekWait, 0.05, 0.175)
+				local baseSync = needsWallbang and CONFIG.WallbangPeekWait or CONFIG.UnmissableSyncWait
+				local peekSync = math.clamp(math.max(baseSync, tracker.smoothPing * 0.35 + 0.045) + tracker.pingJitter * 0.35, 0.065, 0.175)
+				peekShooterPosOverride = savedCF.Position
 				local okPeek, peekErr = pcall(function()
 					myHRP.AssemblyLinearVelocity = Vector3.zero
 					myHRP.CFrame = peekCF
@@ -2287,7 +3888,7 @@ local function shootMurderer(silentNoNotify)
 					if not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then return end
 					local actualHandle = gun and gun:FindFirstChild("Handle")
 					local estHandlePos = (actualHandle and actualHandle.Position) or (peekCF * CFrame.new(1.25, 0.45, -0.6)).Position
-					solveDirectAim(true, { estHandlePos })
+					Pred.solveFinalAim(0, true, true, { estHandlePos, peekCF.Position })
 					local freshTarget = tracker.aimPos or targetPos
 					local losOk = tracker.hasLOS or (not silentNoNotify)
 					if losOk and not isLineBlockedByInnocent(estHandlePos, freshTarget) then
@@ -2303,6 +3904,7 @@ local function shootMurderer(silentNoNotify)
 					end
 				end)
 
+				peekShooterPosOverride = nil
 				holding = false
 				holdConn:Disconnect()
 				if myHum and myHum.Parent then
@@ -2326,8 +3928,8 @@ local function shootMurderer(silentNoNotify)
 			if didFire then
 				spawnShotLine(muzzlePos, shotVisualTarget, didWallbang)
 				if not silentNoNotify then
-					local modeTag = didWallbang and " [WALLBANG]" or ""
-					notify("Shoot", string.format("Fired at %s (%s)%s", murd.DisplayName, tracker.aimPart, modeTag))
+					local modeTag = didWallbang and " [WALLBANG]" or (peekCF and " [SYNC]" or "")
+					notify("Shoot", string.format("Fired at %s (%s · %dms)%s", murd.DisplayName, tracker.aimPart, math.round(tracker.effectiveLead * 1000), modeTag))
 				end
 			end
 		end
@@ -2981,7 +4583,7 @@ do
 		strip.Name = "StatusStrip"
 		strip.AnchorPoint = Vector2.new(0.5, 0)
 		strip.Position = UDim2.new(0.5, 0, 0, 10)
-		strip.Size = UDim2.fromOffset(224, 28)
+		strip.Size = UDim2.fromOffset(336, 28)
 		strip.BackgroundTransparency = 1
 		strip.Parent = screenGui
 
@@ -2994,7 +4596,7 @@ do
 			strip.Position = UDim2.new(0.5, 0, 0, topY)
 			local cam = getCamera()
 			local vpX = cam and cam.ViewportSize.X or 1280
-			stripScale.Scale = (vpX > 0 and vpX < 250) and math.clamp((vpX - 16) / 230, 0.62, 1) or 1
+			stripScale.Scale = (vpX > 0 and vpX < 360) and math.clamp((vpX - 16) / 344, 0.62, 1) or 1
 		end
 		syncStripLayout()
 
@@ -3030,7 +4632,8 @@ do
 
 		local autoBtn, autoStroke = makePill(72)
 		local wbBtn, wbStroke = makePill(68)
-		local coinBtn, coinStroke = makePill(72)
+		local syncBtn, syncStroke = makePill(76)
+		local predBtn, predStroke = makePill(102)
 
 		local function stylePill(btn, stroke, text, active, activeCol)
 			btn.Text = text
@@ -3040,9 +4643,10 @@ do
 		end
 
 		refreshStatusPills = function()
-			stylePill(autoBtn, autoStroke, "AUTO [T]", CONFIG.AutoShoot, CONFIG.AutoShootColor)
-			stylePill(wbBtn, wbStroke, "WB [V]", CONFIG.Wallbang, CONFIG.WallbangColor)
-			stylePill(coinBtn, coinStroke, "COIN [C]", CONFIG.CoinAura, CONFIG.CoinAuraColor)
+			stylePill(autoBtn, autoStroke, "AUTO [T]", CONFIG.AutoShoot, CONFIG.PredReadyColor)
+			stylePill(wbBtn, wbStroke, "WB [V]", CONFIG.Wallbang, CONFIG.PredWallbangColor)
+			stylePill(syncBtn, syncStroke, "SYNC [U]", CONFIG.UnmissableSync, CONFIG.ShotLineColor)
+			stylePill(predBtn, predStroke, string.upper(Pred.getActiveMode()) .. " [P]", true, Color3.fromRGB(255, 255, 255))
 		end
 
 		autoBtn.MouseButton1Click:Connect(function()
@@ -3055,13 +4659,14 @@ do
 			refreshStatusPills()
 			notify("Wallbang", CONFIG.Wallbang and "ON (bullets bypass walls)" or "OFF (clear LOS only)")
 		end)
-		coinBtn.MouseButton1Click:Connect(function()
-			CONFIG.CoinAura = not CONFIG.CoinAura
-			if not CONFIG.CoinAura then
-				restoreTrackedCoins()
-			end
+		syncBtn.MouseButton1Click:Connect(function()
+			CONFIG.UnmissableSync = not CONFIG.UnmissableSync
 			refreshStatusPills()
-			notify("Coin Aura", CONFIG.CoinAura and "ON (7-stud loop-teleport)" or "OFF")
+			notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
+		end)
+		predBtn.MouseButton1Click:Connect(function()
+			Pred.cycleMode()
+			refreshStatusPills()
 		end)
 
 		refreshStatusPills()
@@ -3088,23 +4693,23 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 		CONFIG.Wallbang = not CONFIG.Wallbang
 		if refreshStatusPills then refreshStatusPills() end
 		notify("Wallbang", CONFIG.Wallbang and "ON (bullets bypass walls)" or "OFF (clear LOS only)")
-	elseif input.KeyCode == CONFIG.CoinAuraKey then
-		CONFIG.CoinAura = not CONFIG.CoinAura
-		if not CONFIG.CoinAura then
-			restoreTrackedCoins()
-		end
+	elseif input.KeyCode == CONFIG.PredictionCycleKey then
+		Pred.cycleMode()
 		if refreshStatusPills then refreshStatusPills() end
-		notify("Coin Aura", CONFIG.CoinAura and "ON (7-stud loop-teleport)" or "OFF")
+	elseif input.KeyCode == CONFIG.UnmissableSyncKey then
+		CONFIG.UnmissableSync = not CONFIG.UnmissableSync
+		if refreshStatusPills then refreshStatusPills() end
+		notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
 	end
 end))
 
--- Main Heartbeat loop: Target LOS + Coin Aura + Loading Bar + ESP + AutoShoot
+-- Main Heartbeat loop: Prediction + Loading Bar + ESP + AutoShoot
 local lastEspSync = 0
 local wasOnCooldown = false
 local lastGrabVisualState = false
 
-table.insert(connections, RunService.Heartbeat:Connect(function()
-	updateTarget()
+table.insert(connections, RunService.Heartbeat:Connect(function(dt)
+	Pred.update(dt)
 
 	if gunGrabActive ~= lastGrabVisualState then
 		lastGrabVisualState = gunGrabActive
@@ -3112,7 +4717,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
 	end
 
 	local now = os.clock()
-	stepCoinAura(now, isShooting)
 
 	if not localHasGun() then
 		cooldownEnd = 0
@@ -3143,7 +4747,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
 		tracker.hasLOS
 		or (CONFIG.Wallbang and CONFIG.WallbangAutoShoot and tracker.wallbangReady and (now - lastFailedAutoPeek) > 0.25)
 	)
-	if CONFIG.AutoShoot and not isShooting and canAutoFire and remaining <= 0 then
+	if CONFIG.AutoShoot and not isShooting and canAutoFire and remaining <= 0 and tracker.predConfidence >= CONFIG.AutoShootMinConfidence then
 		local ls = ensureLocalState()
 		if ls.char and ls.char:FindFirstChild("Gun") then
 			task.spawn(shootMurderer, true)
@@ -3154,15 +4758,6 @@ end))
 screenGui.Destroying:Connect(function()
 	scriptActive = false
 	gunGrabActive = false
-	restoreTrackedCoins()
-	for _, cList in pairs(coinContainerConns) do
-		clearConnList(cList)
-	end
-	table.clear(coinContainerConns)
-	table.clear(coinList)
-	table.clear(coinHomeCF)
-	table.clear(coinTouchCache)
-	table.clear(coinIndex)
 	clearConnList(localCharConns)
 	clearConnList(localBpConns)
 	for _, conn in ipairs(connections) do
@@ -3180,9 +4775,11 @@ screenGui.Destroying:Connect(function()
 		shotAdornmentAnchor:Destroy()
 		shotAdornmentAnchor = nil
 	end
+	if predVisuals.dot then predVisuals.dot:Destroy() predVisuals.dot = nil end
+	if predVisuals.origin then predVisuals.origin:Destroy() predVisuals.origin = nil end
 	for char in pairs(espCache) do
 		removePlayerESP(char)
 	end
 end)
 
-notify("Arethusa", "Loaded: Detailed Tracer + 7-Stud Coin Aura (C) + WB (V).")
+notify("Arethusa", "Loaded: Detailed Tracer + Unmissable Sync (U) + Pred (P) + WB (V).
