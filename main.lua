@@ -6,7 +6,6 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
-local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local GuiService = game:GetService("GuiService")
@@ -49,6 +48,12 @@ local CONFIG = {
 	ShowPredictionDot = true,
 	ShowPredOnlyWithGun = false,
 
+	-- Bullet Spawn Inside Murderer (spawns bullet inside murderer hitbox)
+	BulletInsideMurd = true, -- toggleable anytime with BulletInsideMurdKey
+	BulletInsideMurdKey = Enum.KeyCode.B,
+	BulletInsideMurdWait = 0.085, -- server CFrame sync wait (s) for CreateBeam
+	BulletInsideMurdColor = Color3.fromRGB(255, 95, 130),
+
 	-- Unmissable Collinear Sync (eliminates sideways crossing error on CreateBeam/Shoot)
 	UnmissableSync = true, -- toggleable anytime with UnmissableSyncKey
 	UnmissableSyncKey = Enum.KeyCode.U,
@@ -73,20 +78,16 @@ local CONFIG = {
 	WallbangPeekWait = 0.074, -- base replication sync time (s) for blink peek
 	WallbangToggleKey = Enum.KeyCode.V,
 
-	-- FPS Booster (reduces heavy effects without changing map look)
-	FPSBooster = true,
-	DisableShadows = true,
-
 	-- Gun Reload & Controls
 	ReloadTime = 2.85, -- fallback MM2 gun reload time (s)
 	ShootKey = Enum.KeyCode.Q,
 	AutoShootToggleKey = Enum.KeyCode.T,
 	AutoShoot = false, -- off on launch
 
-	-- Role Dot ESP (decal-like always-on-top dot above everyone) & Trap/Gun Highlights
+	-- Role Dot ESP (always-on-top dot pinned above live in-round players) & Trap/Gun Highlights
 	RoleDotSize = 14,
 	RoleDotOutlineThickness = 1.5,
-	RoleDotHeightOffset = 2.4,
+	RoleDotHeightOffset = 0.55,
 	MurdererColor = Color3.fromRGB(255, 35, 35),
 	SheriffColor = Color3.fromRGB(0, 165, 255),
 	HeroColor = Color3.fromRGB(185, 95, 255),
@@ -299,6 +300,10 @@ local function enforceSpeed(char)
 				hum.WalkSpeed = CONFIG.TargetWalkSpeed
 			end
 		end))
+		table.insert(localCharConns, hum.Died:Connect(function()
+			rolesDirty = true
+			filterDirty = true
+		end))
 	end
 end
 
@@ -345,14 +350,85 @@ local roundSheriffName = nil
 local cachedMurd = nil
 local rolesDirty = true
 
+local lobbyCache = { model = nil, cf = CFrame.identity, half = Vector3.zero, spawnsPos = nil, lastRefresh = 0 }
+
+local function refreshLobbyCache()
+	local now = os.clock()
+	if lobbyCache.model and lobbyCache.model.Parent == workspace and (now - lobbyCache.lastRefresh) < 3.0 then
+		return
+	end
+	lobbyCache.lastRefresh = now
+	local lobby = workspace:FindFirstChild("Lobby")
+	lobbyCache.model = lobby
+	lobbyCache.spawnsPos = nil
+	if lobby and lobby:IsA("Model") then
+		local okBB, cf, size = pcall(function()
+			return lobby:GetBoundingBox()
+		end)
+		if okBB and size.X < 1500 and size.Y < 800 and size.Z < 1500 then
+			lobbyCache.cf = cf
+			lobbyCache.half = size * 0.5
+		else
+			lobbyCache.half = Vector3.zero
+			local spawns = lobby:FindFirstChild("Spawns")
+			if spawns then
+				local sum = Vector3.zero
+				local count = 0
+				for _, child in ipairs(spawns:GetChildren()) do
+					if child:IsA("BasePart") then
+						sum = sum + child.Position
+						count = count + 1
+					end
+				end
+				if count > 0 then
+					lobbyCache.spawnsPos = sum / count
+				end
+			end
+		end
+	else
+		lobbyCache.half = Vector3.zero
+	end
+end
+
+local function isCharInLobby(char)
+	if not char or not char.Parent then
+		return true
+	end
+	local part = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head") or char.PrimaryPart
+	if not part or not part:IsA("BasePart") then
+		return false
+	end
+	refreshLobbyCache()
+	if not lobbyCache.model then
+		return false
+	end
+	local pos = part.Position
+	if lobbyCache.half.Magnitude > 0 then
+		local rel = lobbyCache.cf:PointToObjectSpace(pos)
+		return math.abs(rel.X) <= (lobbyCache.half.X + 2)
+			and math.abs(rel.Y) <= (lobbyCache.half.Y + 6)
+			and math.abs(rel.Z) <= (lobbyCache.half.Z + 2)
+	elseif lobbyCache.spawnsPos then
+		local d = pos - lobbyCache.spawnsPos
+		return (d.X * d.X + d.Z * d.Z) <= (220 * 220) and math.abs(d.Y) <= 80
+	end
+	return false
+end
+
 local function isAlive(p)
+	if not p or not p.Parent then
+		return false
+	end
 	local pdata = playerData[p.Name]
-	if pdata and pdata.Dead then
+	if pdata and (pdata.Dead or pdata.Killed) then
 		return false
 	end
 	local char = p.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	return hum ~= nil and hum.Health > 0
+	if not char or not char.Parent then
+		return false
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
 end
 
 local function hasTool(p, toolName)
@@ -2409,8 +2485,12 @@ function Pred.clearTarget()
 end
 
 function Pred.update(dt)
+	if not isAlive(localPlayer) or isCharInLobby(localPlayer.Character) then
+		Pred.clearTarget()
+		return
+	end
 	local murd = findMurderer()
-	if not murd or not murd.Character or murd == localPlayer then
+	if not murd or not murd.Character or murd == localPlayer or isCharInLobby(murd.Character) then
 		Pred.clearTarget()
 		return
 	end
@@ -2638,22 +2718,22 @@ function Pred.cycleMode()
 end
 
 -- ============================================================================
--- 4. ALWAYS-ON-TOP ROLE DOT ESP (DECAL-STYLE DOT ABOVE EVERYONE THROUGH WALLS)
+-- 4. ALWAYS-ON-TOP ROLE DOT ESP (WORLD-PINNED ABOVE HEAD, HIDDEN IN LOBBY/DEAD)
 -- ============================================================================
 local espCache = {}
 
-local function getRoleDotAnchor(char, cached)
+local function getRoleDotTopPart(char, cached)
 	local head = (cached and cached.head and cached.head.Parent == char) and cached.head or char:FindFirstChild("Head")
 	if head and head:IsA("BasePart") then
 		if cached then cached.head = head end
-		return head, Vector3.new(0, CONFIG.RoleDotHeightOffset, 0)
+		return head, (head.Size.Y * 0.5) + CONFIG.RoleDotHeightOffset
 	end
 	local hrp = (cached and cached.hrp and cached.hrp.Parent == char) and cached.hrp or char:FindFirstChild("HumanoidRootPart")
 	if hrp and hrp:IsA("BasePart") then
 		if cached then cached.hrp = hrp end
-		return hrp, Vector3.new(0, CONFIG.RoleDotHeightOffset + 1.4, 0)
+		return hrp, (hrp.Size.Y * 0.5) + 1.8 + CONFIG.RoleDotHeightOffset
 	end
-	return char, Vector3.new(0, CONFIG.RoleDotHeightOffset + 1.6, 0)
+	return nil, 0
 end
 
 local function getOrCreatePlayerESP(char)
@@ -2661,7 +2741,7 @@ local function getOrCreatePlayerESP(char)
 		return nil
 	end
 	local cached = espCache[char]
-	if cached and cached.bbg and cached.bbg.Parent and cached.dot and cached.dot.Parent then
+	if cached and cached.bbg and cached.bbg.Parent and cached.dot and cached.dot.Parent and cached.att and cached.att.Parent then
 		return cached
 	end
 
@@ -2669,21 +2749,35 @@ local function getOrCreatePlayerESP(char)
 		local old = char:FindFirstChild(name)
 		if old then old:Destroy() end
 	end
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc.Name == "ArethusaRoleDotAtt" then
+			desc:Destroy()
+		end
+	end
 
-	local adornee, worldOffset = getRoleDotAnchor(char, nil)
+	local topPart, topY = getRoleDotTopPart(char, nil)
+	if not topPart then
+		return nil
+	end
+
+	local att = Instance.new("Attachment")
+	att.Name = "ArethusaRoleDotAtt"
+	att.Position = Vector3.new(0, topY, 0)
+	att.Parent = topPart
+
 	local dotSize = CONFIG.RoleDotSize
 	local pad = math.ceil(CONFIG.RoleDotOutlineThickness * 2) + 2
 
 	local bbg = Instance.new("BillboardGui")
 	bbg.Name = "ArethusaRoleDot"
-	bbg.Adornee = adornee
+	bbg.Adornee = att
 	bbg.AlwaysOnTop = true
 	bbg.Active = false
 	bbg.LightInfluence = 0
 	bbg.MaxDistance = math.huge
 	bbg.Size = UDim2.fromOffset(dotSize + pad, dotSize + pad)
 	bbg.StudsOffset = Vector3.zero
-	bbg.StudsOffsetWorldSpace = worldOffset
+	bbg.StudsOffsetWorldSpace = Vector3.zero
 	bbg.Enabled = false
 	bbg.Parent = char
 
@@ -2710,6 +2804,9 @@ local function getOrCreatePlayerESP(char)
 
 	cached = {
 		bbg = bbg,
+		att = att,
+		topPart = topPart,
+		topY = topY,
 		dot = dot,
 		stroke = stroke,
 		role = "",
@@ -2724,53 +2821,70 @@ end
 local function removePlayerESP(char)
 	local cached = espCache[char]
 	if cached then
-		if cached.bbg then cached.bbg:Destroy() end
+		if cached.att and cached.att.Parent then cached.att:Destroy() end
+		if cached.bbg and cached.bbg.Parent then cached.bbg:Destroy() end
 		espCache[char] = nil
 	end
+end
+
+local function updateRoleDotWorldTop(cached, topPart, topY)
+	if not cached or not cached.att or not topPart or not topPart.Parent then return end
+	if cached.att.Parent ~= topPart then
+		cached.att.Parent = topPart
+	end
+	local worldOffset = Vector3.new(0, topY, 0)
+	local localPos = topPart.CFrame:VectorToObjectSpace(worldOffset)
+	cached.att.Position = localPos
 end
 
 local function syncRoles()
 	rolesDirty = false
 	local murd, sher, hero = refreshRoles()
+	local activeRound = (murd ~= nil) or (sher ~= nil) or (hero ~= nil)
 
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= localPlayer and p.Character then
 			local char = p.Character
-			local cached = getOrCreatePlayerESP(char)
-			if cached then
-				local hum = (cached.hum and cached.hum.Parent == char) and cached.hum or char:FindFirstChildOfClass("Humanoid")
-				cached.hum = hum
-				if not hum or hum.Health <= 0 then
-					if cached.bbg.Enabled then
-						cached.bbg.Enabled = false
-					end
-				else
-					local adornee, worldOffset = getRoleDotAnchor(char, cached)
-					if cached.bbg.Adornee ~= adornee then
-						cached.bbg.Adornee = adornee
-						cached.bbg.StudsOffsetWorldSpace = worldOffset
-					end
+			local cached = espCache[char]
+			local aliveNow = isAlive(p)
+			local inLobby = isCharInLobby(char)
 
-					local newRole = (p == murd and "MURDERER")
-						or (p == hero and "HERO")
-						or (p == sher and "SHERIFF")
-						or "INNOCENT"
-
-					if cached.role ~= newRole then
-						cached.role = newRole
-						if newRole == "MURDERER" then
-							cached.dot.BackgroundColor3 = CONFIG.MurdererColor
-						elseif newRole == "HERO" then
-							cached.dot.BackgroundColor3 = CONFIG.HeroColor
-						elseif newRole == "SHERIFF" then
-							cached.dot.BackgroundColor3 = CONFIG.SheriffColor
-						else
-							cached.dot.BackgroundColor3 = CONFIG.InnocentColor
+			if (not activeRound) or (not aliveNow) or inLobby then
+				if cached and cached.bbg and cached.bbg.Enabled then
+					cached.bbg.Enabled = false
+				end
+			else
+				cached = cached or getOrCreatePlayerESP(char)
+				if cached then
+					local topPart, topY = getRoleDotTopPart(char, cached)
+					if not topPart then
+						if cached.bbg.Enabled then
+							cached.bbg.Enabled = false
 						end
-					end
+					else
+						updateRoleDotWorldTop(cached, topPart, topY)
 
-					if not cached.bbg.Enabled then
-						cached.bbg.Enabled = true
+						local newRole = (p == murd and "MURDERER")
+							or (p == hero and "HERO")
+							or (p == sher and "SHERIFF")
+							or "INNOCENT"
+
+						if cached.role ~= newRole then
+							cached.role = newRole
+							if newRole == "MURDERER" then
+								cached.dot.BackgroundColor3 = CONFIG.MurdererColor
+							elseif newRole == "HERO" then
+								cached.dot.BackgroundColor3 = CONFIG.HeroColor
+							elseif newRole == "SHERIFF" then
+								cached.dot.BackgroundColor3 = CONFIG.SheriffColor
+							else
+								cached.dot.BackgroundColor3 = CONFIG.InnocentColor
+							end
+						end
+
+						if not cached.bbg.Enabled then
+							cached.bbg.Enabled = true
+						end
 					end
 				end
 			end
@@ -2780,6 +2894,17 @@ local function syncRoles()
 	for cachedChar in pairs(espCache) do
 		if not cachedChar.Parent then
 			removePlayerESP(cachedChar)
+		end
+	end
+end
+
+local function updateAllRoleDotAnchors()
+	for char, cached in pairs(espCache) do
+		if char.Parent and cached.bbg and cached.bbg.Enabled and cached.att and cached.att.Parent then
+			local topPart, topY = getRoleDotTopPart(char, cached)
+			if topPart then
+				updateRoleDotWorldTop(cached, topPart, topY)
+			end
 		end
 	end
 end
@@ -2883,6 +3008,7 @@ local function hookPlayerCharacter(p, char)
 			table.insert(cList, hum.Died:Connect(function()
 				filterDirty = true
 				rolesDirty = true
+				removePlayerESP(char)
 			end))
 		else
 			table.insert(cList, char.ChildAdded:Connect(function(c)
@@ -2890,6 +3016,7 @@ local function hookPlayerCharacter(p, char)
 					table.insert(cList, c.Died:Connect(function()
 						filterDirty = true
 						rolesDirty = true
+						removePlayerESP(char)
 					end))
 				end
 			end))
@@ -2940,47 +3067,8 @@ table.insert(connections, Players.PlayerRemoving:Connect(function(p)
 end))
 
 -- ============================================================================
--- 5. ZERO-FREEZE FPS BOOSTER + TRAP & GUN DROP ROUTER
+-- 5. TRAP & GUN DROP ROUTER
 -- ============================================================================
-local function isArethusaObj(inst)
-	return string.sub(inst.Name, 1, 8) == "Arethusa" or inst.Name == "GunAuraLayingCylinder"
-end
-
-local function applyFPSBooster()
-	if not CONFIG.FPSBooster then return end
-
-	pcall(function()
-		if CONFIG.DisableShadows then
-			Lighting.GlobalShadows = false
-		end
-		Lighting.EnvironmentDiffuseScale = 0
-		Lighting.EnvironmentSpecularScale = 0
-		for _, fx in ipairs(Lighting:GetChildren()) do
-			if fx:IsA("BloomEffect") or fx:IsA("BlurEffect") or fx:IsA("DepthOfFieldEffect") or fx:IsA("SunRaysEffect") then
-				fx.Enabled = false
-			end
-		end
-	end)
-
-	pcall(function()
-		local terrain = workspace:FindFirstChildOfClass("Terrain")
-		if terrain then
-			terrain.WaterWaveSize = 0
-			terrain.WaterWaveSpeed = 0
-			terrain.WaterReflectance = 0
-			terrain.WaterTransparency = 0
-		end
-	end)
-
-	pcall(function()
-		table.insert(connections, Lighting.ChildAdded:Connect(function(fx)
-			if fx:IsA("BloomEffect") or fx:IsA("BlurEffect") or fx:IsA("DepthOfFieldEffect") or fx:IsA("SunRaysEffect") then
-				fx.Enabled = false
-			end
-		end))
-	end)
-end
-
 local function applyTrapESP(desc)
 	if desc.Name == "Trap" and desc.Parent and (desc.Parent:IsA("Folder") or desc.Parent:IsA("Model")) then
 		if desc:IsA("BasePart") then
@@ -3268,13 +3356,6 @@ table.insert(connections, workspace.DescendantAdded:Connect(function(desc)
 		return
 	end
 
-	if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Smoke") or desc:IsA("Fire") or desc:IsA("Sparkles") then
-		if CONFIG.FPSBooster and not isArethusaObj(desc) then
-			desc.Enabled = false
-		end
-		return
-	end
-
 	if desc.Parent and desc.Parent.Name == "GunDrop" and not activeGunDrop then
 		setupGunAura(desc.Parent)
 	end
@@ -3286,7 +3367,6 @@ table.insert(connections, workspace.DescendantRemoving:Connect(function(desc)
 	end
 end))
 
-applyFPSBooster()
 task.spawn(function()
 	local descendants = workspace:GetDescendants()
 	for i, desc in ipairs(descendants) do
@@ -3296,10 +3376,6 @@ task.spawn(function()
 			setupGunAura(desc)
 		elseif name == "Trap" then
 			applyTrapESP(desc)
-		elseif CONFIG.FPSBooster and (desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Smoke") or desc:IsA("Fire") or desc:IsA("Sparkles")) then
-			if not isArethusaObj(desc) then
-				desc.Enabled = false
-			end
 		end
 		if i % 200 == 0 then
 			task.wait()
@@ -3308,7 +3384,7 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- 7. DETAILED SHOT TRACER, REMOTE RESOLVER & COLLINEAR UNMISSABLE SYNC
+-- 7. DETAILED SHOT TRACER, REMOTE RESOLVER & BULLET-INSIDE-MURDERER SYNC
 -- ============================================================================
 local isShooting = false
 local lastFailedAutoPeek = 0
@@ -3333,13 +3409,13 @@ local function ensureShotAnchor()
 	return anchor
 end
 
-local function spawnShotLine(startPos, endPos, isWallbang)
+local function spawnShotLine(startPos, endPos, isWallbang, customColor)
 	if not CONFIG.ShowShotLine then return end
 	local delta = endPos - startPos
 	local dist = delta.Magnitude
 	if dist < 0.25 then return end
 
-	local col = isWallbang and CONFIG.ShotWallbangColor or CONFIG.ShotLineColor
+	local col = customColor or (isWallbang and CONFIG.ShotWallbangColor or CONFIG.ShotLineColor)
 	local dir = delta / dist
 	local mid = startPos + delta * 0.5
 	local lookCF = CFrame.lookAt(mid, endPos)
@@ -3359,7 +3435,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		end
 
 		if CONFIG.ShotLineDetailed then
-			-- 1. Wide soft outer glow sleeve
 			local outerGlow = reg(Instance.new("CylinderHandleAdornment"))
 			outerGlow.Name = "ArethusaShotGlow"
 			outerGlow.Adornee = adornee
@@ -3374,7 +3449,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			TweenService:Create(outerGlow, fadeOut, { Transparency = 1, Radius = r * 0.35 }):Play()
 		end
 
-		-- 2. Main colored beam
 		local beamCyl = reg(Instance.new("CylinderHandleAdornment"))
 		beamCyl.Name = "ArethusaShotLine"
 		beamCyl.Adornee = adornee
@@ -3388,7 +3462,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		beamCyl.Parent = shotAdornmentParent
 		TweenService:Create(beamCyl, fadeOut, { Transparency = 1, Radius = 0.005 }):Play()
 
-		-- 3. Hot white inner core
 		local coreCyl = reg(Instance.new("CylinderHandleAdornment"))
 		coreCyl.Name = "ArethusaShotCore"
 		coreCyl.Adornee = adornee
@@ -3403,7 +3476,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 		TweenService:Create(coreCyl, fadeOut, { Transparency = 1, Radius = 0.002 }):Play()
 
 		if CONFIG.ShotLineDetailed then
-			-- 4. High-velocity traveling projectile bolt along the tracer
 			local segLen = math.min(5.5, dist * 0.32)
 			local travelDist = math.max(0.1, dist - segLen)
 			local boltStart = startPos + dir * (segLen * 0.5)
@@ -3426,7 +3498,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 				Radius = r * 0.2,
 			}):Play()
 
-			-- 5. Muzzle flash + expanding muzzle ring
 			local muzzleFlash = reg(Instance.new("SphereHandleAdornment"))
 			muzzleFlash.Name = "ArethusaShotMuzzle"
 			muzzleFlash.Adornee = adornee
@@ -3453,7 +3524,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			muzzleRing.Parent = shotAdornmentParent
 			TweenService:Create(muzzleRing, ringOut, { Transparency = 1, Radius = 0.52, InnerRadius = 0.46 }):Play()
 
-			-- 6. Expanding impact shockwave ring
 			local impactRing = reg(Instance.new("CylinderHandleAdornment"))
 			impactRing.Name = "ArethusaShotImpactRing"
 			impactRing.Adornee = adornee
@@ -3468,7 +3538,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			impactRing.Parent = shotAdornmentParent
 			TweenService:Create(impactRing, ringOut, { Transparency = 1, Radius = 0.95, InnerRadius = 0.86 }):Play()
 
-			-- 7. Wallbang entry & exit breach rings on map geometry
 			if isWallbang then
 				local mParams = getMapParams()
 				local entryHit = workspace:Raycast(startPos, delta, mParams)
@@ -3507,7 +3576,6 @@ local function spawnShotLine(startPos, endPos, isWallbang)
 			end
 		end
 
-		-- 8. Impact core flash sphere
 		local impactSphere = reg(Instance.new("SphereHandleAdornment"))
 		impactSphere.Name = "ArethusaShotImpact"
 		impactSphere.Adornee = adornee
@@ -3730,6 +3798,43 @@ local function safeLookAtFlat(cand, targetPos, fallbackCF)
 	return fallbackCF and (fallbackCF.Rotation + cand) or CFrame.new(cand)
 end
 
+local function getMurdererHitboxCore(murdChar, delta)
+	if not murdChar then return nil, nil end
+	local upperTorso = murdChar:FindFirstChild("UpperTorso")
+	local hrpPart = murdChar:FindFirstChild("HumanoidRootPart")
+	local torso = murdChar:FindFirstChild("Torso")
+	local head = murdChar:FindFirstChild("Head")
+	local d = delta or Vector3.zero
+	if upperTorso and upperTorso:IsA("BasePart") and hrpPart and hrpPart:IsA("BasePart") then
+		return upperTorso.Position:Lerp(hrpPart.Position, 0.45) + d, hrpPart
+	elseif torso and torso:IsA("BasePart") then
+		return torso.Position + d, torso
+	elseif hrpPart and hrpPart:IsA("BasePart") then
+		return hrpPart.Position + d, hrpPart
+	elseif head and head:IsA("BasePart") then
+		return head.Position + d, head
+	end
+	return nil, nil
+end
+
+local function getLocalHandleOffset(myHRP, gun)
+	local handle = gun and gun:FindFirstChild("Handle")
+	if myHRP and handle and handle:IsA("BasePart") then
+		local rel = myHRP.CFrame:PointToObjectSpace(handle.Position)
+		if rel.Magnitude > 0.1 and rel.Magnitude < 6.0 then
+			return rel
+		end
+	end
+	return Vector3.new(1.25, 0.35, -0.85)
+end
+
+local function buildInsideMurdPose(myHRP, gun, corePos)
+	local handleRel = getLocalHandleOffset(myHRP, gun)
+	local hrpCF = CFrame.new(corePos - handleRel)
+	local estHandle = (hrpCF * CFrame.new(handleRel)).Position
+	return hrpCF, estHandle
+end
+
 local function isValidPeekCandidate(cand, targetPos, mParams, lParams, fallbackCF)
 	local floorCheck = workspace:Raycast(cand, Vector3.new(0, -40, 0), mParams)
 	if not floorCheck then
@@ -3837,8 +3942,12 @@ local function shootMurderer(silentNoNotify)
 	if isShooting then return end
 	if os.clock() < cooldownEnd then return end
 
+	if not isAlive(localPlayer) or isCharInLobby(localPlayer.Character) then
+		return
+	end
+
 	local murd = findMurderer()
-	if not murd or not murd.Character or murd == localPlayer then
+	if not murd or not murd.Character or murd == localPlayer or isCharInLobby(murd.Character) then
 		if not silentNoNotify then
 			notify("Shoot", "No murderer found!")
 		end
@@ -3889,29 +3998,134 @@ local function shootMurderer(silentNoNotify)
 
 		if remoteKind == "Shoot" then
 			local fireOrigin = originPos
-			local velDir, velSpd = Pred.safeUnitXZ(tracker.parabolic.velXZ)
-			if CONFIG.UnmissableSync and velSpd > 1.2 and (tracker.hasLOS or CONFIG.Wallbang) then
-				local candOrigin = targetPos - velDir * 4.5
-				if isClearFromOrigin(candOrigin, targetPos, getLosParams()) and isClearFromOrigin(targetPos, candOrigin, getMapParams()) and not isLineBlockedByInnocent(candOrigin, targetPos) then
-					fireOrigin = candOrigin
-					didWallbang = not tracker.hasLOS
+			local didInside = false
+			if CONFIG.BulletInsideMurd and (tracker.hasLOS or CONFIG.Wallbang) then
+				local liveCore = getMurdererHitboxCore(murdChar, (tracker.predPos and (tracker.predPos - murdHRP.Position) * 0.65) or Vector3.zero)
+				local innerAim = liveCore or targetPos
+				local offset = Vector3.new(0.08, 0.02, 0.06)
+				fireOrigin = innerAim - offset
+				targetPos = innerAim + offset
+				didInside = true
+				didWallbang = not tracker.hasLOS
+			else
+				local velDir, velSpd = Pred.safeUnitXZ(tracker.parabolic.velXZ)
+				if CONFIG.UnmissableSync and velSpd > 1.2 and (tracker.hasLOS or CONFIG.Wallbang) then
+					local candOrigin = targetPos - velDir * 4.5
+					if isClearFromOrigin(candOrigin, targetPos, getLosParams()) and isClearFromOrigin(targetPos, candOrigin, getMapParams()) and not isLineBlockedByInnocent(candOrigin, targetPos) then
+						fireOrigin = candOrigin
+						didWallbang = not tracker.hasLOS
+					elseif not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
+						fireOrigin = findWallExitOrigin(originPos, targetPos, getLosParams())
+						didWallbang = true
+					end
 				elseif not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
 					fireOrigin = findWallExitOrigin(originPos, targetPos, getLosParams())
 					didWallbang = true
 				end
-			elseif not tracker.hasLOS and CONFIG.Wallbang and CONFIG.WallbangOriginPush then
-				fireOrigin = findWallExitOrigin(originPos, targetPos, getLosParams())
-				didWallbang = true
 			end
 			cooldownTotal = reloadSec
 			cooldownEnd = os.clock() + reloadSec
 			fireGunRemoteAsync("Shoot", gunRemote, fireOrigin, targetPos)
-			spawnShotLine(muzzlePos, targetPos, didWallbang)
+			spawnShotLine(muzzlePos, targetPos, didWallbang, didInside and CONFIG.BulletInsideMurdColor or nil)
 			if not silentNoNotify then
-				local modeTag = didWallbang and " [WALLBANG]" or ""
+				local modeTag = didInside and " [INSIDE-HIT]" or (didWallbang and " [WALLBANG]" or "")
 				notify("Shoot", string.format("Fired at %s (%s · %dms)%s", murd.DisplayName, tracker.aimPart, math.round(tracker.effectiveLead * 1000), modeTag))
 			end
 		elseif remoteKind == "CreateBeam" then
+			local insideAllowed = CONFIG.BulletInsideMurd and (tracker.hasLOS or CONFIG.Wallbang)
+			if insideAllowed then
+				local insideSync = math.clamp(math.max(CONFIG.BulletInsideMurdWait, tracker.smoothPing * 0.45 + 0.05) + tracker.pingJitter * 0.30, 0.070, 0.195)
+				local savedCF = myHRP.CFrame
+				local savedVel = myHRP.AssemblyLinearVelocity
+				local savedAutoRotate = myHum.AutoRotate
+				myHum.AutoRotate = false
+				if myHum.Sit then
+					myHum.Sit = false
+				end
+
+				local didFire = false
+				local shotVisualTarget = targetPos
+				local holding = true
+				local mParams = getMapParams()
+
+				local function computeLiveInsideGoal()
+					if not murdChar.Parent or not murdHRP.Parent then return nil end
+					local velLead = Pred.clampVecXZ(tracker.parabolic.velXZ * (insideSync * 0.45), tracker.walkCap * 0.15)
+					local vy = tracker.isAirborne and math.clamp(tracker.kalman.velY * (insideSync * 0.45), -4, 4) or 0
+					local core = getMurdererHitboxCore(murdChar, Vector3.new(velLead.X, vy, velLead.Z))
+					if not core then return nil end
+					local hrpCF, estHandle = buildInsideMurdPose(myHRP, gun, core)
+					if workspace:Raycast(core, estHandle - core, mParams) then
+						return CFrame.new(core), core
+					end
+					return hrpCF, core
+				end
+
+				local initPoseCF, initCore = computeLiveInsideGoal()
+				local holdConn = RunService.Heartbeat:Connect(function()
+					if holding and myHRP and myHRP.Parent and murdHRP and murdHRP.Parent then
+						local liveCF = computeLiveInsideGoal() or initPoseCF
+						if liveCF then
+							myHRP.AssemblyLinearVelocity = Vector3.zero
+							myHRP.AssemblyAngularVelocity = Vector3.zero
+							myHRP.CFrame = liveCF
+						end
+					end
+				end)
+				task.delay(0.55, function()
+					holding = false
+				end)
+
+				peekShooterPosOverride = savedCF.Position
+				local okInside, insideErr = pcall(function()
+					if initPoseCF then
+						myHRP.AssemblyLinearVelocity = Vector3.zero
+						myHRP.CFrame = initPoseCF
+					end
+					task.wait(insideSync)
+
+					if not myHRP.Parent or myHum.Health <= 0 or not isAlive(murd) then return end
+					local liveCore, corePart = getMurdererHitboxCore(murdChar, Vector3.zero)
+					local actualHandle = gun and gun:FindFirstChild("Handle")
+					local liveHandlePos = (actualHandle and actualHandle.Position) or (initCore or targetPos)
+					if liveCore and corePart then
+						local aimPt = liveCore
+						if (aimPt - liveHandlePos).Magnitude < 0.05 then
+							aimPt = liveCore + Vector3.new(0, 0.22, 0)
+						end
+						shotVisualTarget = aimPt
+						cooldownTotal = reloadSec
+						cooldownEnd = os.clock() + reloadSec
+						didFire = true
+						fireGunRemoteAsync("CreateBeam", gunRemote, liveHandlePos, aimPt, true)
+						RunService.Heartbeat:Wait()
+					end
+				end)
+
+				peekShooterPosOverride = nil
+				holding = false
+				holdConn:Disconnect()
+				if myHum and myHum.Parent then
+					myHum.AutoRotate = savedAutoRotate
+				end
+				if myHRP and myHRP.Parent then
+					myHRP.AssemblyLinearVelocity = savedVel
+					myHRP.AssemblyAngularVelocity = Vector3.zero
+					myHRP.CFrame = savedCF
+				end
+				if not okInside then
+					error(insideErr)
+				end
+
+				if didFire then
+					spawnShotLine(muzzlePos, shotVisualTarget, not tracker.hasLOS, CONFIG.BulletInsideMurdColor)
+					if not silentNoNotify then
+						notify("Shoot", string.format("Fired INSIDE %s (%s · %dms)", murd.DisplayName, tracker.aimPart, math.round(tracker.effectiveLead * 1000)))
+					end
+				end
+				return
+			end
+
 			local murdDist = (targetPos - originPos).Magnitude
 			local murdSpd = tracker.parabolic.velXZ.Magnitude
 			local needsWallbang = (not tracker.hasLOS) and CONFIG.Wallbang
@@ -4680,7 +4894,7 @@ do
 		strip.Name = "StatusStrip"
 		strip.AnchorPoint = Vector2.new(0.5, 0)
 		strip.Position = UDim2.new(0.5, 0, 0, 10)
-		strip.Size = UDim2.fromOffset(336, 28)
+		strip.Size = UDim2.fromOffset(414, 28)
 		strip.BackgroundTransparency = 1
 		strip.Parent = screenGui
 
@@ -4693,7 +4907,7 @@ do
 			strip.Position = UDim2.new(0.5, 0, 0, topY)
 			local cam = getCamera()
 			local vpX = cam and cam.ViewportSize.X or 1280
-			stripScale.Scale = (vpX > 0 and vpX < 360) and math.clamp((vpX - 16) / 345, 0.62, 1) or 1
+			stripScale.Scale = (vpX > 0 and vpX < 430) and math.clamp((vpX - 16) / 420, 0.56, 1) or 1
 		end
 		syncStripLayout()
 
@@ -4730,6 +4944,7 @@ do
 		local autoBtn, autoStroke = makePill(72)
 		local wbBtn, wbStroke = makePill(68)
 		local syncBtn, syncStroke = makePill(76)
+		local inmBtn, inmStroke = makePill(72)
 		local predBtn, predStroke = makePill(102)
 
 		local function stylePill(btn, stroke, text, active, activeCol)
@@ -4743,6 +4958,7 @@ do
 			stylePill(autoBtn, autoStroke, "AUTO [T]", CONFIG.AutoShoot, CONFIG.PredReadyColor)
 			stylePill(wbBtn, wbStroke, "WB [V]", CONFIG.Wallbang, CONFIG.PredWallbangColor)
 			stylePill(syncBtn, syncStroke, "SYNC [U]", CONFIG.UnmissableSync, CONFIG.ShotLineColor)
+			stylePill(inmBtn, inmStroke, "INM [B]", CONFIG.BulletInsideMurd, CONFIG.BulletInsideMurdColor)
 			stylePill(predBtn, predStroke, string.upper(Pred.getActiveMode()) .. " [P]", true, Color3.fromRGB(255, 255, 255))
 		end
 
@@ -4760,6 +4976,11 @@ do
 			CONFIG.UnmissableSync = not CONFIG.UnmissableSync
 			refreshStatusPills()
 			notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
+		end)
+		inmBtn.MouseButton1Click:Connect(function()
+			CONFIG.BulletInsideMurd = not CONFIG.BulletInsideMurd
+			refreshStatusPills()
+			notify("Bullet Inside Murd", CONFIG.BulletInsideMurd and "ON (spawns inside murderer hitbox)" or "OFF")
 		end)
 		predBtn.MouseButton1Click:Connect(function()
 			Pred.cycleMode()
@@ -4797,6 +5018,10 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 		CONFIG.UnmissableSync = not CONFIG.UnmissableSync
 		if refreshStatusPills then refreshStatusPills() end
 		notify("Unmissable Sync", CONFIG.UnmissableSync and "ON (collinear close-sync)" or "OFF (pure prediction)")
+	elseif input.KeyCode == CONFIG.BulletInsideMurdKey then
+		CONFIG.BulletInsideMurd = not CONFIG.BulletInsideMurd
+		if refreshStatusPills then refreshStatusPills() end
+		notify("Bullet Inside Murd", CONFIG.BulletInsideMurd and "ON (spawns inside murderer hitbox)" or "OFF")
 	end
 end))
 
@@ -4837,12 +5062,17 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	if rolesDirty or (now - lastEspSync >= 0.25) then
 		lastEspSync = now
 		syncRoles()
+	else
+		updateAllRoleDotAnchors()
 	end
 
 	local hasTarget = tracker.player ~= nil and tracker.char ~= nil and tracker.hrp ~= nil
-	local canAutoFire = hasTarget and not tracker.innocentBlocked and (
-		tracker.hasLOS
-		or (CONFIG.Wallbang and CONFIG.WallbangAutoShoot and tracker.wallbangReady and (now - lastFailedAutoPeek) > 0.25)
+	local canAutoFire = hasTarget and (
+		(CONFIG.BulletInsideMurd and (tracker.hasLOS or CONFIG.Wallbang))
+		or (not tracker.innocentBlocked and (
+			tracker.hasLOS
+			or (CONFIG.Wallbang and CONFIG.WallbangAutoShoot and tracker.wallbangReady and (now - lastFailedAutoPeek) > 0.25)
+		))
 	)
 	if CONFIG.AutoShoot and not isShooting and canAutoFire and remaining <= 0
 		and now >= tracker.reversalHoldUntil
@@ -4882,4 +5112,4 @@ screenGui.Destroying:Connect(function()
 	end
 end)
 
-notify("Arethusa", "Loaded: Role Dots + Auto-Calibrated Pred (P) + Unmissable Sync (U) + WB (V).")
+notify("Arethusa", "Loaded: Role Dots + Inside-Murd (B) + Pred (P) + Sync (U) + WB (V).")
